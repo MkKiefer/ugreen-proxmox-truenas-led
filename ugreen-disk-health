@@ -1,0 +1,517 @@
+#!/usr/bin/env python3
+"""
+ugreen-disk-health - show TrueNAS disk health on the bay LEDs of a UGREEN NAS
+(DXP4800 GT) running Proxmox, with the SATA controller passed through to a
+TrueNAS VM.
+
+Runs on the Proxmox HOST. Every few seconds it asks TrueNAS (through the QEMU
+guest agent - no network - using TrueNAS' own `midclt` API client) for the
+pool layout and, less often, the SMART health of each disk. It maps every disk to its physical bay through the
+port it sits on at the ASMedia ASM1164 controller, and sets the bay LED with
+ugreen_leds_cli (https://github.com/miskcoo/ugreen_leds_controller).
+
+Python 3 standard library only.
+"""
+
+import argparse
+import configparser
+import json
+import logging
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+
+log = logging.getLogger("ugreen-disk-health")
+
+# --------------------------------------------------------------------------
+# LED styles. Format: mode R G B [T_ON T_OFF]; mode is on | blink | breath | off
+# Each can be overridden in the [styles] section of the config file.
+# --------------------------------------------------------------------------
+DEFAULT_STYLES = {
+    "empty":       "off",                    # no disk in the bay
+    "unused":      "on 255 255 255",         # disk present, not in any pool
+    "ok":          "on 0 255 0",             # pool member, ONLINE, no errors
+    "resilver":    "breath 160 0 255 1000 1000",  # disk being resilvered
+    "warn":        "on 255 110 0",           # errors counted, OFFLINE, SMART pre-fail
+    "degraded":    "on 255 0 0",             # ZFS marked the disk DEGRADED
+    "fault":       "blink 255 0 0 300 300",  # FAULTED/UNAVAIL/REMOVED or SMART failing
+    "unreachable": "breath 0 80 255 2000 2000",  # TrueNAS not answering (VM down?)
+    "locate":      "blink 255 255 255 150 150",  # --locate
+}
+
+# Higher number wins when several things are known about one bay.
+SEVERITY = {"empty": 0, "unused": 1, "ok": 2, "resilver": 3, "warn": 4,
+            "degraded": 5, "fault": 6}
+
+ASM1164 = ("0x1b21", "0x1164")
+
+# Shell script run inside TrueNAS via `qm guest exec <vmid> --pass-stdin 1 -- sh -s`.
+REMOTE_SCRIPT = r"""
+SMART=__SMART__
+echo "@@POOLS"
+midclt call pool.query 2>/dev/null || echo "@@ERR midclt"
+echo "@@DEVS"
+ctrls=""
+for c in /sys/bus/pci/devices/*; do
+  [ "$(cat "$c/vendor" 2>/dev/null)" = "__VEN__" ] || continue
+  [ "$(cat "$c/device" 2>/dev/null)" = "__DEV__" ] || continue
+  ctrls="$ctrls ${c##*/}"
+  echo "CTRL ${c##*/} $(cd "$c" && ls -d ata* 2>/dev/null | tr '\n' ' ')"
+done
+for d in /sys/block/sd*; do
+  [ -e "$d" ] || continue
+  echo "DEV ${d##*/} $(readlink -f "$d")"
+done
+echo "@@INFO"
+lsblk -dnro NAME,SERIAL,MODEL 2>/dev/null
+if [ "$SMART" = 1 ]; then
+  echo "@@SMART"
+  for d in /sys/block/sd*; do
+    [ -e "$d" ] || continue
+    p=$(readlink -f "$d")
+    for c in $ctrls; do
+      case "$p" in
+        *"/$c/"*)
+          n=${d##*/}
+          smartctl -n standby -H "/dev/$n" >/dev/null 2>&1
+          echo "SMART $n $?"
+          ;;
+      esac
+    done
+  done
+fi
+echo "@@END"
+"""
+
+
+class RemoteError(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------
+# Config
+# --------------------------------------------------------------------------
+def load_config(path):
+    cfg = configparser.ConfigParser(inline_comment_prefixes=(";", "#"))
+    cfg.read_dict({
+        "truenas": {"vmid": "", "smart": "yes", "smart_every": "20"},
+        "leds": {"cli": "/usr/local/bin/ugreen_leds_cli",
+                 "write_protocol": "smbus-block", "bays": "4",
+                 "port_to_bay": "1,2,3,4", "brightness": "64"},
+        "daemon": {"interval": "30", "unreachable_after": "3",
+                   "refresh_every": "20",
+                   "state_file": "/var/lib/ugreen-disk-health/state.json"},
+        "styles": {},
+    })
+    if path and not cfg.read(path):
+        sys.exit(f"cannot read config file {path}")
+    if not cfg["truenas"]["vmid"].isdigit():
+        sys.exit("set [truenas] vmid (the TrueNAS VM's ID) in the config file")
+    return cfg
+
+
+def parse_style(text):
+    parts = text.split()
+    mode = parts[0].lower()
+    if mode == "off":
+        return ("off",)
+    if mode not in ("on", "blink", "breath"):
+        raise ValueError(f"bad LED mode '{mode}' in style '{text}'")
+    rgb = [int(x) for x in parts[1:4]]
+    if len(rgb) != 3:
+        raise ValueError(f"style '{text}' needs R G B")
+    if mode == "on":
+        return ("on", *rgb)
+    t = [int(x) for x in parts[4:6]] or [500, 500]
+    return (mode, *rgb, *t)
+
+
+# --------------------------------------------------------------------------
+# Talking to TrueNAS
+# --------------------------------------------------------------------------
+def fetch(cfg, with_smart):
+    """Run REMOTE_SCRIPT inside the TrueNAS VM through the QEMU guest agent.
+    No network involved; the agent runs commands as root in the guest."""
+    script = (REMOTE_SCRIPT
+              .replace("__SMART__", "1" if with_smart else "0")
+              .replace("__VEN__", ASM1164[0]).replace("__DEV__", ASM1164[1]))
+    cmd = ["qm", "guest", "exec", cfg["truenas"]["vmid"], "--pass-stdin", "1",
+           "--timeout", "60", "--", "sh", "-s"]
+    try:
+        r = subprocess.run(cmd, input=script, capture_output=True, text=True,
+                           timeout=90)
+    except subprocess.TimeoutExpired:
+        raise RemoteError("qm guest exec timed out")
+    except OSError as e:
+        raise RemoteError(f"cannot run qm: {e}")
+    try:
+        res = json.loads(r.stdout)
+    except json.JSONDecodeError:
+        msg = (r.stderr or r.stdout).strip().splitlines()
+        raise RemoteError(f"guest agent not answering (rc={r.returncode}): "
+                          f"{msg[-1] if msg else 'no output'}")
+    out = res.get("out-data", "")
+    if "@@END" not in out:
+        raise RemoteError(f"guest command failed (exitcode={res.get('exitcode')}): "
+                          f"{res.get('err-data', '').strip()[-200:]}")
+    return parse_remote(out)
+
+
+def parse_remote(text):
+    sections, cur = {}, None
+    for line in text.splitlines():
+        if line.startswith("@@ERR"):
+            raise RemoteError("'midclt call pool.query' failed inside TrueNAS")
+        if line.startswith("@@"):
+            cur = line[2:].strip()
+            sections[cur] = []
+        elif cur:
+            sections[cur].append(line)
+
+    try:
+        pools = json.loads("\n".join(sections.get("POOLS", [])) or "[]")
+    except json.JSONDecodeError as e:
+        raise RemoteError(f"could not parse pool.query output: {e}")
+
+    ctrls, devs = {}, {}
+    for line in sections.get("DEVS", []):
+        parts = line.split()
+        if parts[:1] == ["CTRL"] and len(parts) >= 2:
+            ctrls[parts[1]] = sorted(parts[2:], key=lambda a: int(a[3:]))
+        elif parts[:1] == ["DEV"] and len(parts) == 3:
+            devs[parts[1]] = parts[2]
+
+    info = {}                       # sdX -> (serial, model), from lsblk -r
+    unesc = lambda s: re.sub(r"\\x([0-9a-fA-F]{2})",
+                             lambda m: chr(int(m.group(1), 16)), s)
+    for line in sections.get("INFO", []):
+        parts = line.split(" ")
+        if parts and parts[0] in devs:
+            serial = unesc(parts[1]) if len(parts) > 1 else ""
+            model = unesc(parts[2]) if len(parts) > 2 else ""
+            info[parts[0]] = (serial, model)
+
+    smart = None
+    if "SMART" in sections:
+        smart = {}
+        for line in sections["SMART"]:
+            parts = line.split()
+            if parts[:1] == ["SMART"] and len(parts) == 3:
+                smart[parts[1]] = int(parts[2])
+    return pools, ctrls, devs, smart, info
+
+
+# --------------------------------------------------------------------------
+# Working out bay states
+# --------------------------------------------------------------------------
+def map_bays(ctrls, devs, port_to_bay):
+    """Return {sdX: bay} for disks behind the ASM1164 controller."""
+    order = []                      # global port list over all matching ctrls
+    for addr in sorted(ctrls):
+        order += [(addr, ata) for ata in ctrls[addr]]
+    result = {}
+    for name, path in devs.items():
+        m = re.search(r"/([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7])/(ata\d+)/",
+                      path)
+        if not m or (m.group(1), m.group(2)) not in order:
+            continue
+        port = order.index((m.group(1), m.group(2)))
+        if port < len(port_to_bay):
+            result[name] = port_to_bay[port]
+    return result
+
+
+def leaf_disk(v):
+    d = v.get("disk")
+    if d:
+        return d
+    dev = v.get("device") or ""
+    m = re.match(r"(sd[a-z]+)\d*$", os.path.basename(dev))
+    return m.group(1) if m else None
+
+
+def walk(vdevs, parents=()):
+    for v in vdevs or []:
+        kids = v.get("children") or []
+        if kids:
+            yield from walk(kids, parents + (v.get("type", ""),))
+        else:
+            yield v, parents
+
+
+def leaf_state(v, parents, resilvering):
+    status = (v.get("status") or "").upper()
+    st = v.get("stats") or {}
+    errors = sum(int(st.get(k) or 0) for k in
+                 ("read_errors", "write_errors", "checksum_errors"))
+    if status in ("FAULTED", "UNAVAIL", "REMOVED"):
+        return "fault"
+    if status == "DEGRADED":
+        return "degraded"
+    if status == "OFFLINE" or errors:
+        return "warn"
+    if resilvering and any(p.upper() in ("REPLACING", "SPARE") for p in parents):
+        return "resilver"
+    return "ok"            # ONLINE, AVAIL / INUSE spares
+
+
+def compute_states(pools, dev_bay, smart, memory, bays):
+    states = {b: "empty" for b in range(1, bays + 1)}
+
+    def put(bay, state):
+        if bay in states and SEVERITY[state] > SEVERITY[states[bay]]:
+            states[bay] = state
+
+    for bay in dev_bay.values():
+        put(bay, "unused")
+
+    for pool in pools:
+        scan = pool.get("scan") or {}
+        resilvering = (str(scan.get("function", "")).upper() == "RESILVER"
+                       and str(scan.get("state", "")).upper() == "SCANNING")
+        topo = pool.get("topology") or {}
+        for group in ("data", "log", "cache", "spare", "special", "dedup"):
+            for v, parents in walk(topo.get(group)):
+                disk, guid = leaf_disk(v), str(v.get("guid", ""))
+                bay = dev_bay.get(disk) if disk else None
+                if bay and guid:
+                    memory[guid] = bay          # remember where this member lives
+                elif not bay and guid in memory:
+                    bay = memory[guid]          # member missing - use last bay
+                if bay:
+                    put(bay, leaf_state(v, parents, resilvering))
+
+    for name, code in (smart or {}).items():
+        bay = dev_bay.get(name)
+        if not bay:
+            continue
+        if code & 8:                  # bit 3: SMART status "failing"
+            put(bay, "fault")
+        elif code & 16 and not code & 0b111:
+            put(bay, "warn")          # bit 4: pre-fail attribute at threshold
+        # bits 0-2 alone (command failed / disk in standby): no information
+    return states
+
+
+# --------------------------------------------------------------------------
+# LEDs
+# --------------------------------------------------------------------------
+class Leds:
+    def __init__(self, cfg, styles):
+        l = cfg["leds"]
+        self.cli = l["cli"]
+        self.brightness = l.getint("brightness")
+        self.styles = styles
+        self.env = dict(os.environ)
+        if l["write_protocol"]:
+            self.env["UGREEN_LEDS_WRITE_PROTOCOL"] = l["write_protocol"]
+        self.current = {}
+
+    def set(self, bay, state, force=False):
+        if not force and self.current.get(bay) == state:
+            return
+        s = self.styles[state]
+        args = [self.cli, f"disk{bay}"]
+        if s[0] == "off":
+            args.append("-off")
+        else:
+            args += ["-color", *map(str, s[1:4]),
+                     "-brightness", str(self.brightness)]
+            args += ["-on"] if s[0] == "on" else [f"-{s[0]}", str(s[4]), str(s[5])]
+        try:
+            r = subprocess.run(args, env=self.env, capture_output=True,
+                               text=True, timeout=15)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            log.error("LED command failed: %s", e)
+            return
+        if r.returncode != 0:
+            log.error("LED command %s failed: %s", " ".join(args),
+                      (r.stderr or r.stdout).strip())
+            return
+        if self.current.get(bay) != state:
+            log.info("bay %d -> %s", bay, state)
+        self.current[bay] = state
+
+
+# --------------------------------------------------------------------------
+# State persistence (remembered bay per ZFS member guid)
+# --------------------------------------------------------------------------
+def load_memory(path):
+    try:
+        with open(path) as f:
+            return {k: int(v) for k, v in json.load(f).items()}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_memory(path, memory):
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(memory, f)
+        os.replace(tmp, path)
+    except OSError as e:
+        log.warning("could not save %s: %s", path, e)
+
+
+# --------------------------------------------------------------------------
+# Commands
+# --------------------------------------------------------------------------
+def cmd_show(cfg, port_to_bay, bays, as_json=False):
+    pools, ctrls, devs, smart, info = fetch(cfg, cfg["truenas"].getboolean("smart"))
+    dev_bay = map_bays(ctrls, devs, port_to_bay)
+    memory = load_memory(cfg["daemon"]["state_file"])
+    states = compute_states(pools, dev_bay, smart, memory, bays)
+
+    # one entry per controller port, in port order (port 1 = first port)
+    ports = []
+    order = [(a, ata) for a in sorted(ctrls) for ata in ctrls[a]]
+    for i, (addr, ata) in enumerate(order):
+        disk = next((n for n, p in devs.items() if f"/{addr}/{ata}/" in p), None)
+        serial, model = info.get(disk, ("", "")) if disk else ("", "")
+        ports.append({"port": i + 1, "ata": ata, "disk": disk,
+                      "serial": serial, "model": model,
+                      "bay": port_to_bay[i] if i < len(port_to_bay) else None,
+                      "state": states.get(dev_bay.get(disk)) if disk else None})
+    if as_json:
+        print(json.dumps({"controllers": ctrls, "ports": ports,
+                          "bays": {str(b): s for b, s in states.items()}}))
+        return
+
+    if not ctrls:
+        print("WARNING: no ASM1164 controller visible inside TrueNAS - "
+              "is it passed through to this VM?")
+    print(f"{'bay':<4} {'disk':<5} {'port':<5} {'serial':<22} {'model':<24} state")
+    for bay in range(1, bays + 1):
+        p = next((p for p in ports if p["bay"] == bay and p["disk"]), None)
+        if p:
+            print(f"{bay:<4} {p['disk']:<5} {p['port']:<5} {p['serial'][:22]:<22} "
+                  f"{p['model'][:24]:<24} {states[bay]}")
+        else:
+            print(f"{bay:<4} {'-':<5} {'-':<5} {'-':<22} {'-':<24} {states[bay]}")
+    print("\nCompare the serials with the labels on the drives. "
+          "Use --locate N to blink a bay.")
+
+
+def cmd_locate(leds, bay, seconds):
+    print(f"blinking bay {bay} for {seconds}s ...")
+    leds.set(bay, "locate", force=True)
+    time.sleep(seconds)
+    leds.set(bay, "empty", force=True)
+    print("done - the service (if running) restores the real state at its next poll")
+
+
+def cmd_test(leds, bays):
+    for state in ["ok", "unused", "warn", "degraded", "fault", "resilver",
+                  "unreachable", "empty"]:
+        print(f"all bays: {state}")
+        for b in range(1, bays + 1):
+            leds.set(b, state, force=True)
+        time.sleep(4)
+
+
+def run_daemon(cfg, leds, port_to_bay, bays, once=False):
+    d = cfg["daemon"]
+    interval = d.getint("interval")
+    unreachable_after = d.getint("unreachable_after")
+    refresh_every = d.getint("refresh_every")
+    smart_on = cfg["truenas"].getboolean("smart")
+    smart_every = max(1, cfg["truenas"].getint("smart_every"))
+    state_file = d["state_file"]
+    memory = load_memory(state_file)
+
+    failures, poll, smart_cache = 0, 0, {}
+    log.info("watching TrueNAS VM %s via guest agent, %d bays, every %ds",
+             cfg["truenas"]["vmid"], bays, interval)
+    while True:
+        want_smart = smart_on and poll % smart_every == 0
+        force = poll % refresh_every == 0      # re-send everything now and then
+        try:
+            pools, ctrls, devs, smart, _ = fetch(cfg, want_smart)
+            if smart is not None:
+                smart_cache = smart
+            dev_bay = map_bays(ctrls, devs, port_to_bay)
+            if not ctrls:
+                log.warning("no ASM1164 controller visible inside TrueNAS")
+            before = dict(memory)
+            states = compute_states(pools, dev_bay, smart_cache, memory, bays)
+            if memory != before:
+                save_memory(state_file, memory)
+            if failures >= unreachable_after:
+                log.info("TrueNAS reachable again")
+            failures = 0
+            for bay, state in states.items():
+                leds.set(bay, state, force=force)
+        except RemoteError as e:
+            failures += 1
+            log.warning("poll failed (%d in a row): %s", failures, e)
+            if failures >= unreachable_after:
+                for bay in range(1, bays + 1):
+                    leds.set(bay, "unreachable", force=force)
+        poll += 1
+        if once:
+            return
+        time.sleep(interval)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[1].strip())
+    ap.add_argument("-c", "--config", default="/etc/ugreen-disk-health.conf")
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--show", action="store_true",
+                   help="print bay/disk mapping and states, change no LEDs")
+    g.add_argument("--once", action="store_true",
+                   help="poll once, set LEDs, exit")
+    g.add_argument("--locate", type=int, metavar="BAY",
+                   help="blink one bay to check which physical slot it is")
+    g.add_argument("--test", action="store_true",
+                   help="cycle all bays through every colour")
+    ap.add_argument("--json", action="store_true",
+                    help="with --show: machine-readable output")
+    ap.add_argument("--seconds", type=int, default=20,
+                    help="duration for --locate (default 20)")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    args = ap.parse_args()
+
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
+                        format="%(levelname)s %(message)s")
+    cfg = load_config(args.config)
+    bays = cfg["leds"].getint("bays")
+    port_to_bay = [int(x) for x in cfg["leds"]["port_to_bay"].split(",")]
+    styles = {k: parse_style(v) for k, v in DEFAULT_STYLES.items()}
+    for k, v in cfg["styles"].items():
+        if k not in styles:
+            sys.exit(f"unknown style '{k}' in [styles]")
+        styles[k] = parse_style(v)
+
+    if args.show:
+        try:
+            cmd_show(cfg, port_to_bay, bays, as_json=args.json)
+        except RemoteError as e:
+            sys.exit(f"error: {e}")
+        return
+
+    leds = Leds(cfg, styles)
+    if args.locate:
+        cmd_locate(leds, args.locate, args.seconds)
+    elif args.test:
+        cmd_test(leds, bays)
+    else:
+        def stop(*_):
+            raise SystemExit(0)
+        signal.signal(signal.SIGTERM, stop)
+        try:
+            run_daemon(cfg, leds, port_to_bay, bays, once=args.once)
+        finally:
+            if not args.once:
+                # don't leave a stale "all green" behind when the service stops
+                for bay in range(1, bays + 1):
+                    leds.set(bay, "empty", force=True)
+
+
+if __name__ == "__main__":
+    main()

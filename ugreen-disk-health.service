@@ -1,0 +1,15 @@
+[Unit]
+Description=UGREEN bay LEDs show TrueNAS disk health
+After=network-online.target pve-guests.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=-/sbin/modprobe i2c-dev
+ExecStartPre=-/sbin/modprobe i2c-designware-platform
+ExecStart=/usr/bin/python3 /usr/local/sbin/ugreen-disk-health --config /etc/ugreen-disk-health.conf
+Restart=always
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

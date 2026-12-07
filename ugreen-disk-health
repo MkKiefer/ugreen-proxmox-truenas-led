@@ -6,18 +6,22 @@ TrueNAS VM.
 
 Runs on the Proxmox HOST. Every few seconds it asks TrueNAS (through the QEMU
 guest agent - no network - using TrueNAS' own `midclt` API client) for the
-pool layout and, less often, the SMART health of each disk. It maps every disk to its physical bay through the
-port it sits on at the ASMedia ASM1164 controller, and sets the bay LED with
-ugreen_leds_cli (https://github.com/miskcoo/ugreen_leds_controller).
+pool layout and, less often, the SMART health of each disk. It maps every disk
+to its physical bay through the port it sits on at the ASMedia ASM1164
+controller, and sets the bay LED with ugreen_leds_cli
+(https://github.com/miskcoo/ugreen_leds_controller).
 
 The LAN LED shows the link of one host network card and whether the default
 gateway answers ping.
 
-Python 3 standard library only.
+Python 3.9+ standard library only.
 """
+
+from __future__ import annotations
 
 import argparse
 import configparser
+import dataclasses
 import json
 import logging
 import os
@@ -26,33 +30,73 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from types import FrameType
+from typing import Any, Literal, NamedTuple, NoReturn, Union, cast
 
 log = logging.getLogger("ugreen-disk-health")
 
 # --------------------------------------------------------------------------
+# Types
+# --------------------------------------------------------------------------
+BayState = Literal["empty", "unused", "ok", "resilver", "warn", "degraded", "fault"]
+LanState = Literal["lan_up", "lan_nogw", "lan_down"]
+LedState = Union[BayState, LanState, Literal["unreachable", "locate"]]
+LedMode = Literal["on", "blink", "breath", "off"]
+Json = dict[str, Any]
+Vdev = Mapping[str, Any]
+
+# --------------------------------------------------------------------------
+# Constants
+# --------------------------------------------------------------------------
+DEFAULT_CONFIG = "/etc/ugreen-disk-health.conf"
+
 # LED styles. Format: mode R G B [T_ON T_OFF]; mode is on | blink | breath | off
 # Each can be overridden in the [styles] section of the config file.
-# --------------------------------------------------------------------------
-DEFAULT_STYLES = {
-    "empty":       "off",                    # no disk in the bay
-    "unused":      "on 255 255 255",         # disk present, not in any pool
-    "ok":          "on 0 255 0",             # pool member, ONLINE, no errors
-    "resilver":    "breath 160 0 255 1000 1000",  # disk being resilvered
-    "warn":        "on 255 110 0",           # errors counted, OFFLINE, SMART pre-fail
-    "degraded":    "on 255 0 0",             # ZFS marked the disk DEGRADED
-    "fault":       "blink 255 0 0 300 300",  # FAULTED/UNAVAIL/REMOVED or SMART failing
+DEFAULT_STYLES: dict[LedState, str] = {
+    "empty": "off",                             # no disk in the bay
+    "unused": "on 255 255 255",                 # disk present, not in any pool
+    "ok": "on 0 255 0",                         # pool member, ONLINE, no errors
+    "resilver": "breath 160 0 255 1000 1000",   # disk being resilvered
+    "warn": "on 255 110 0",                     # errors counted, OFFLINE, SMART pre-fail
+    "degraded": "on 255 0 0",                   # ZFS marked the disk DEGRADED
+    "fault": "blink 255 0 0 300 300",           # FAULTED/UNAVAIL/REMOVED or SMART failing
     "unreachable": "breath 0 80 255 2000 2000",  # TrueNAS not answering (VM down?)
-    "locate":      "blink 255 255 255 150 150",  # --locate
-    "lan_up":      "on 0 255 0",             # LAN: link up, gateway answers
-    "lan_nogw":    "on 255 110 0",           # LAN: link up, gateway not answering
-    "lan_down":    "on 255 0 0",             # LAN: no link (cable, switch)
+    "locate": "blink 255 255 255 150 150",      # --locate
+    "lan_up": "on 0 255 0",                     # LAN: link up, gateway answers
+    "lan_nogw": "on 255 110 0",                 # LAN: link up, gateway not answering
+    "lan_down": "on 255 0 0",                   # LAN: no link (cable, switch)
 }
 
 # Higher number wins when several things are known about one bay.
-SEVERITY = {"empty": 0, "unused": 1, "ok": 2, "resilver": 3, "warn": 4,
-            "degraded": 5, "fault": 6}
+SEVERITY: dict[BayState, int] = {
+    "empty": 0, "unused": 1, "ok": 2, "resilver": 3, "warn": 4, "degraded": 5, "fault": 6,
+}
 
-ASM1164 = ("0x1b21", "0x1164")
+ASM1164_VENDOR = "0x1b21"
+ASM1164_DEVICE = "0x1164"
+
+COLOR_MAX = 255         # max value of R, G, B and brightness
+TOPOLOGY_GROUPS = ("data", "log", "cache", "spare", "special", "dedup")
+DEFAULT_BLINK_MS = (500, 500)
+LAN_LED = "netdev"
+
+QM_GUEST_TIMEOUT = 60   # seconds the guest agent lets the remote script run
+QM_TIMEOUT = 90         # seconds before we give up on `qm` itself
+CMD_TIMEOUT = 15        # seconds for LED, ip and ping commands
+TEST_STEP_SECONDS = 4
+
+# SMART exit-status bits (see `man smartctl`, EXIT STATUS).
+SMART_CMD_BITS = 0b111  # bits 0-2: command line / open / command failed (e.g. standby)
+SMART_FAILING = 1 << 3  # bit 3: SMART status "failing"
+SMART_PREFAIL = 1 << 4  # bit 4: pre-fail attribute at or below threshold
+
+PCI_ATA_RE = re.compile(r"/([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7])/(ata\d+)/")
+PARTITION_RE = re.compile(r"(sd[a-z]+)\d*$")
+LSBLK_ESCAPE_RE = re.compile(r"\\x([0-9a-fA-F]{2})")
+GATEWAY_RE = re.compile(r"\bvia (\S+)")
 
 # Shell script run inside TrueNAS via `qm guest exec <vmid> --pass-stdin 1 -- sh -s`.
 REMOTE_SCRIPT = r"""
@@ -93,167 +137,350 @@ echo "@@END"
 """
 
 
+# --------------------------------------------------------------------------
+# Errors
+# --------------------------------------------------------------------------
 class RemoteError(Exception):
-    pass
+    """TrueNAS could not be queried through the guest agent."""
+
+
+class ConfigError(Exception):
+    """The configuration file is missing or invalid."""
+
+
+# --------------------------------------------------------------------------
+# Data
+# --------------------------------------------------------------------------
+@dataclass(frozen=True)
+class LedStyle:
+    """How one LED looks: mode, colour and (for blink/breath) on/off times in ms."""
+
+    mode: LedMode
+    rgb: tuple[int, int, int] = (0, 0, 0)
+    timing: tuple[int, int] = DEFAULT_BLINK_MS
+
+    @classmethod
+    def parse(cls, text: str) -> LedStyle:
+        """Parse ``mode R G B [T_ON T_OFF]``."""
+        parts = text.split()
+        if not parts:
+            raise ValueError("empty LED style")
+        mode = parts[0].lower()
+        if mode == "off":
+            return cls("off")
+        if mode not in ("on", "blink", "breath"):
+            raise ValueError(f"bad LED mode '{mode}' in style '{text}'")
+        try:
+            numbers = [int(x) for x in parts[1:]]
+        except ValueError:
+            raise ValueError(f"style '{text}' contains a non-number") from None
+        try:
+            r, g, b = numbers[:3]
+        except ValueError:
+            raise ValueError(f"style '{text}' needs R G B") from None
+        if not all(0 <= c <= COLOR_MAX for c in (r, g, b)):
+            raise ValueError(f"style '{text}': colours must be 0-{COLOR_MAX}")
+        times = numbers[3:]
+        if mode == "on":
+            return cls("on", (r, g, b))
+        if len(times) not in (0, len(DEFAULT_BLINK_MS)):
+            raise ValueError(f"style '{text}' needs both T_ON and T_OFF, or neither")
+        on_ms, off_ms = times or DEFAULT_BLINK_MS
+        return cls(cast(LedMode, mode), (r, g, b), (on_ms, off_ms))
+
+    def cli_args(self, brightness: int) -> list[str]:
+        """Arguments for ugreen_leds_cli after the LED name."""
+        if self.mode == "off":
+            return ["-off"]
+        args = ["-color", *map(str, self.rgb), "-brightness", str(brightness)]
+        if self.mode == "on":
+            return [*args, "-on"]
+        return [*args, f"-{self.mode}", *map(str, self.timing)]
+
+
+@dataclass(frozen=True)
+class Config:
+    """Validated settings from the config file."""
+
+    vmid: str
+    smart: bool
+    smart_every: int
+    led_cli: str
+    write_protocol: str
+    bays: int
+    port_to_bay: tuple[int, ...]
+    brightness: int
+    interval: int
+    unreachable_after: int
+    refresh_every: int
+    state_file: Path
+    lan_interface: str
+    styles: dict[LedState, LedStyle]
+
+
+class DiskInfo(NamedTuple):
+    serial: str = ""
+    model: str = ""
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    """Everything one poll of TrueNAS returned."""
+
+    pools: list[Json]
+    controllers: dict[str, list[str]]   # PCI address -> ata ports, in port order
+    devices: dict[str, str]             # sdX -> resolved sysfs path
+    smart: dict[str, int] | None     # sdX -> smartctl exit code; None = not checked
+    info: dict[str, DiskInfo]           # sdX -> serial / model
+
+    def ports(self) -> list[tuple[str, str]]:
+        """Global port list (PCI address, ataN) over all matching controllers."""
+        return [(addr, ata) for addr in sorted(self.controllers)
+                for ata in self.controllers[addr]]
+
+
+@dataclass(frozen=True)
+class LanStatus:
+    interface: str
+    link: bool
+    speed: str
+    gateway: str | None
+    gateway_ok: bool | None
+    state: LanState
+
+
+@dataclass(frozen=True)
+class PortInfo:
+    port: int
+    ata: str
+    disk: str | None
+    serial: str
+    model: str
+    bay: int | None
+    state: BayState | None
 
 
 # --------------------------------------------------------------------------
 # Config
 # --------------------------------------------------------------------------
-def load_config(path):
+CONFIG_DEFAULTS: dict[str, dict[str, str]] = {
+    "truenas": {"vmid": "", "smart": "yes", "smart_every": "20"},
+    "leds": {"cli": "/usr/local/bin/ugreen_leds_cli", "write_protocol": "smbus-block",
+             "bays": "4", "port_to_bay": "1,2,3,4", "brightness": "64"},
+    "daemon": {"interval": "30", "unreachable_after": "3", "refresh_every": "20",
+               "state_file": "/var/lib/ugreen-disk-health/state.json"},
+    "lan": {"interface": ""},
+    "styles": {},
+}
+
+
+def _getint(cfg: configparser.ConfigParser, section: str, key: str, minimum: int = 0) -> int:
+    try:
+        value = cfg.getint(section, key)
+    except ValueError:
+        raise ConfigError(f"[{section}] {key} must be a whole number") from None
+    if value < minimum:
+        raise ConfigError(f"[{section}] {key} must be at least {minimum}")
+    return value
+
+
+def _load_styles(section: configparser.SectionProxy) -> dict[LedState, LedStyle]:
+    names: dict[str, LedState] = {state: state for state in DEFAULT_STYLES}
+    raw = dict(DEFAULT_STYLES)
+    for key, value in section.items():
+        state = names.get(key)
+        if state is None:
+            raise ConfigError(f"unknown style '{key}' in [styles]")
+        raw[state] = value
+    try:
+        return {state: LedStyle.parse(text) for state, text in raw.items()}
+    except ValueError as e:
+        raise ConfigError(f"[styles] {e}") from None
+
+
+def load_config(path: str | None) -> Config:
     cfg = configparser.ConfigParser(inline_comment_prefixes=(";", "#"))
-    cfg.read_dict({
-        "truenas": {"vmid": "", "smart": "yes", "smart_every": "20"},
-        "leds": {"cli": "/usr/local/bin/ugreen_leds_cli",
-                 "write_protocol": "smbus-block", "bays": "4",
-                 "port_to_bay": "1,2,3,4", "brightness": "64"},
-        "daemon": {"interval": "30", "unreachable_after": "3",
-                   "refresh_every": "20",
-                   "state_file": "/var/lib/ugreen-disk-health/state.json"},
-        "lan": {"interface": ""},
-        "styles": {},
-    })
-    if path and not cfg.read(path):
-        sys.exit(f"cannot read config file {path}")
-    if not cfg["truenas"]["vmid"].isdigit():
-        sys.exit("set [truenas] vmid (the TrueNAS VM's ID) in the config file")
-    return cfg
+    cfg.read_dict(CONFIG_DEFAULTS)
+    try:
+        if path and not cfg.read(path):
+            raise ConfigError(f"cannot read config file {path}")
+    except configparser.Error as e:
+        raise ConfigError(str(e)) from None
 
+    vmid = cfg["truenas"]["vmid"]
+    if not vmid.isdigit():
+        raise ConfigError("set [truenas] vmid (the TrueNAS VM's ID) in the config file")
+    try:
+        smart = cfg.getboolean("truenas", "smart")
+    except ValueError:
+        raise ConfigError("[truenas] smart must be yes or no") from None
 
-def parse_style(text):
-    parts = text.split()
-    mode = parts[0].lower()
-    if mode == "off":
-        return ("off",)
-    if mode not in ("on", "blink", "breath"):
-        raise ValueError(f"bad LED mode '{mode}' in style '{text}'")
-    rgb = [int(x) for x in parts[1:4]]
-    if len(rgb) != 3:
-        raise ValueError(f"style '{text}' needs R G B")
-    if mode == "on":
-        return ("on", *rgb)
-    t = [int(x) for x in parts[4:6]] or [500, 500]
-    return (mode, *rgb, *t)
+    bays = _getint(cfg, "leds", "bays", minimum=1)
+    try:
+        port_to_bay = tuple(int(x) for x in cfg["leds"]["port_to_bay"].split(","))
+    except ValueError:
+        raise ConfigError("[leds] port_to_bay must be a comma-separated list of bays") from None
+    if not all(1 <= b <= bays for b in port_to_bay):
+        raise ConfigError(f"[leds] port_to_bay: every bay must be between 1 and {bays}")
+    brightness = _getint(cfg, "leds", "brightness")
+    if brightness > COLOR_MAX:
+        raise ConfigError(f"[leds] brightness must be 0-{COLOR_MAX}")
+
+    return Config(
+        vmid=vmid,
+        smart=smart,
+        smart_every=_getint(cfg, "truenas", "smart_every", minimum=1),
+        led_cli=cfg["leds"]["cli"],
+        write_protocol=cfg["leds"]["write_protocol"],
+        bays=bays,
+        port_to_bay=port_to_bay,
+        brightness=brightness,
+        interval=_getint(cfg, "daemon", "interval", minimum=1),
+        unreachable_after=_getint(cfg, "daemon", "unreachable_after", minimum=1),
+        refresh_every=_getint(cfg, "daemon", "refresh_every", minimum=1),
+        state_file=Path(cfg["daemon"]["state_file"]),
+        lan_interface=cfg["lan"]["interface"],
+        styles=_load_styles(cfg["styles"]),
+    )
 
 
 # --------------------------------------------------------------------------
 # Talking to TrueNAS
 # --------------------------------------------------------------------------
-def fetch(cfg, with_smart):
+def fetch(vmid: str, with_smart: bool) -> Snapshot:
     """Run REMOTE_SCRIPT inside the TrueNAS VM through the QEMU guest agent.
-    No network involved; the agent runs commands as root in the guest."""
+
+    No network involved; the agent runs commands as root in the guest.
+    """
     script = (REMOTE_SCRIPT
               .replace("__SMART__", "1" if with_smart else "0")
-              .replace("__VEN__", ASM1164[0]).replace("__DEV__", ASM1164[1]))
-    cmd = ["qm", "guest", "exec", cfg["truenas"]["vmid"], "--pass-stdin", "1",
-           "--timeout", "60", "--", "sh", "-s"]
+              .replace("__VEN__", ASM1164_VENDOR)
+              .replace("__DEV__", ASM1164_DEVICE))
+    cmd = ["qm", "guest", "exec", vmid, "--pass-stdin", "1",
+           "--timeout", str(QM_GUEST_TIMEOUT), "--", "sh", "-s"]
     try:
-        r = subprocess.run(cmd, input=script, capture_output=True, text=True,
-                           timeout=90)
+        proc = subprocess.run(cmd, input=script, capture_output=True, text=True,
+                              timeout=QM_TIMEOUT, check=False)
     except subprocess.TimeoutExpired:
-        raise RemoteError("qm guest exec timed out")
+        raise RemoteError("qm guest exec timed out") from None
     except OSError as e:
-        raise RemoteError(f"cannot run qm: {e}")
+        raise RemoteError(f"cannot run qm: {e}") from e
+
     try:
-        res = json.loads(r.stdout)
+        result = json.loads(proc.stdout)
     except json.JSONDecodeError:
-        msg = (r.stderr or r.stdout).strip().splitlines()
-        raise RemoteError(f"guest agent not answering (rc={r.returncode}): "
-                          f"{msg[-1] if msg else 'no output'}")
-    out = res.get("out-data", "")
+        lines = (proc.stderr or proc.stdout).strip().splitlines()
+        raise RemoteError(f"guest agent not answering (rc={proc.returncode}): "
+                          f"{lines[-1] if lines else 'no output'}") from None
+    if not isinstance(result, dict):
+        raise RemoteError(f"unexpected answer from qm guest exec: {proc.stdout[:200]}")
+
+    out = str(result.get("out-data", ""))
     if "@@END" not in out:
-        raise RemoteError(f"guest command failed (exitcode={res.get('exitcode')}): "
-                          f"{res.get('err-data', '').strip()[-200:]}")
+        err = str(result.get("err-data", "")).strip()[-200:]
+        raise RemoteError(f"guest command failed (exitcode={result.get('exitcode')}): {err}")
     return parse_remote(out)
 
 
-def parse_remote(text):
-    sections, cur = {}, None
+def _split_sections(text: str) -> dict[str, list[str]]:
+    sections: dict[str, list[str]] = {}
+    current: str | None = None
     for line in text.splitlines():
         if line.startswith("@@ERR"):
             raise RemoteError("'midclt call pool.query' failed inside TrueNAS")
         if line.startswith("@@"):
-            cur = line[2:].strip()
-            sections[cur] = []
-        elif cur:
-            sections[cur].append(line)
+            current = line[2:].strip()
+            sections[current] = []
+        elif current:
+            sections[current].append(line)
+    return sections
+
+
+def _unescape_lsblk(text: str) -> str:
+    """Undo lsblk -r escaping (``\\x20`` for a space etc.)."""
+    return LSBLK_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
+
+
+def parse_remote(text: str) -> Snapshot:
+    """Parse the output of REMOTE_SCRIPT."""
+    sections = _split_sections(text)
 
     try:
         pools = json.loads("\n".join(sections.get("POOLS", [])) or "[]")
     except json.JSONDecodeError as e:
-        raise RemoteError(f"could not parse pool.query output: {e}")
+        raise RemoteError(f"could not parse pool.query output: {e}") from e
+    if not isinstance(pools, list):
+        raise RemoteError("pool.query did not return a list")
 
-    ctrls, devs = {}, {}
+    controllers: dict[str, list[str]] = {}
+    devices: dict[str, str] = {}
     for line in sections.get("DEVS", []):
         parts = line.split()
         if parts[:1] == ["CTRL"] and len(parts) >= 2:
-            ctrls[parts[1]] = sorted(parts[2:], key=lambda a: int(a[3:]))
+            controllers[parts[1]] = sorted(parts[2:], key=lambda ata: int(ata[3:]))
         elif parts[:1] == ["DEV"] and len(parts) == 3:
-            devs[parts[1]] = parts[2]
+            devices[parts[1]] = parts[2]
 
-    info = {}                       # sdX -> (serial, model), from lsblk -r
-    unesc = lambda s: re.sub(r"\\x([0-9a-fA-F]{2})",
-                             lambda m: chr(int(m.group(1), 16)), s)
+    info: dict[str, DiskInfo] = {}
     for line in sections.get("INFO", []):
-        parts = line.split(" ")
-        if parts and parts[0] in devs:
-            serial = unesc(parts[1]) if len(parts) > 1 else ""
-            model = unesc(parts[2]) if len(parts) > 2 else ""
-            info[parts[0]] = (serial, model)
+        name, *rest = line.split(" ")
+        if name in devices:
+            info[name] = DiskInfo(*(_unescape_lsblk(f) for f in rest[:2]))
 
-    smart = None
+    smart: dict[str, int] | None = None
     if "SMART" in sections:
         smart = {}
         for line in sections["SMART"]:
             parts = line.split()
-            if parts[:1] == ["SMART"] and len(parts) == 3:
+            if parts[:1] == ["SMART"] and len(parts) == 3 and parts[2].isdigit():
                 smart[parts[1]] = int(parts[2])
-    return pools, ctrls, devs, smart, info
+
+    return Snapshot(pools=pools, controllers=controllers, devices=devices,
+                    smart=smart, info=info)
 
 
 # --------------------------------------------------------------------------
 # Working out bay states
 # --------------------------------------------------------------------------
-def map_bays(ctrls, devs, port_to_bay):
+def map_bays(snapshot: Snapshot, port_to_bay: Sequence[int]) -> dict[str, int]:
     """Return {sdX: bay} for disks behind the ASM1164 controller."""
-    order = []                      # global port list over all matching ctrls
-    for addr in sorted(ctrls):
-        order += [(addr, ata) for ata in ctrls[addr]]
-    result = {}
-    for name, path in devs.items():
-        m = re.search(r"/([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7])/(ata\d+)/",
-                      path)
-        if not m or (m.group(1), m.group(2)) not in order:
+    port_index = {port: i for i, port in enumerate(snapshot.ports())}
+    result: dict[str, int] = {}
+    for name, path in snapshot.devices.items():
+        m = PCI_ATA_RE.search(path)
+        if not m:
             continue
-        port = order.index((m.group(1), m.group(2)))
-        if port < len(port_to_bay):
+        port = port_index.get((m.group(1), m.group(2)))
+        if port is not None and port < len(port_to_bay):
             result[name] = port_to_bay[port]
     return result
 
 
-def leaf_disk(v):
-    d = v.get("disk")
-    if d:
-        return d
-    dev = v.get("device") or ""
-    m = re.match(r"(sd[a-z]+)\d*$", os.path.basename(dev))
+def leaf_disk(vdev: Vdev) -> str | None:
+    """Kernel disk name (sdX) of a leaf vdev, if TrueNAS knows it."""
+    disk = vdev.get("disk")
+    if disk:
+        return str(disk)
+    m = PARTITION_RE.match(os.path.basename(vdev.get("device") or ""))
     return m.group(1) if m else None
 
 
-def walk(vdevs, parents=()):
-    for v in vdevs or []:
-        kids = v.get("children") or []
-        if kids:
-            yield from walk(kids, parents + (v.get("type", ""),))
+def walk(vdevs: Sequence[Vdev] | None,
+         parents: tuple[str, ...] = ()) -> Iterator[tuple[Vdev, tuple[str, ...]]]:
+    """Yield every leaf vdev with the types of the vdevs above it."""
+    for vdev in vdevs or []:
+        children = vdev.get("children") or []
+        if children:
+            yield from walk(children, (*parents, str(vdev.get("type", ""))))
         else:
-            yield v, parents
+            yield vdev, parents
 
 
-def leaf_state(v, parents, resilvering):
-    status = (v.get("status") or "").upper()
-    st = v.get("stats") or {}
-    errors = sum(int(st.get(k) or 0) for k in
-                 ("read_errors", "write_errors", "checksum_errors"))
+def leaf_state(vdev: Vdev, parents: Sequence[str], resilvering: bool) -> BayState:
+    status = str(vdev.get("status") or "").upper()
+    stats = vdev.get("stats") or {}
+    errors = sum(int(stats.get(k) or 0)
+                 for k in ("read_errors", "write_errors", "checksum_errors"))
     if status in ("FAULTED", "UNAVAIL", "REMOVED"):
         return "fault"
     if status == "DEGRADED":
@@ -262,13 +489,26 @@ def leaf_state(v, parents, resilvering):
         return "warn"
     if resilvering and any(p.upper() in ("REPLACING", "SPARE") for p in parents):
         return "resilver"
-    return "ok"            # ONLINE, AVAIL / INUSE spares
+    return "ok"  # ONLINE, AVAIL / INUSE spares
 
 
-def compute_states(pools, dev_bay, smart, memory, bays):
-    states = {b: "empty" for b in range(1, bays + 1)}
+def _is_resilvering(pool: Json) -> bool:
+    scan = pool.get("scan") or {}
+    return (str(scan.get("function", "")).upper() == "RESILVER"
+            and str(scan.get("state", "")).upper() == "SCANNING")
 
-    def put(bay, state):
+
+def compute_states(pools: Sequence[Json], dev_bay: Mapping[str, int],
+                   smart: Mapping[str, int] | None, memory: dict[str, int],
+                   bays: int) -> dict[int, BayState]:
+    """Return {bay: state} for bays 1..bays.
+
+    ``memory`` maps ZFS member guids to the bay they were last seen in; it is
+    updated in place so a missing member still lights up its old bay.
+    """
+    states: dict[int, BayState] = {b: "empty" for b in range(1, bays + 1)}
+
+    def put(bay: int, state: BayState) -> None:
         if bay in states and SEVERITY[state] > SEVERITY[states[bay]]:
             states[bay] = state
 
@@ -276,122 +516,130 @@ def compute_states(pools, dev_bay, smart, memory, bays):
         put(bay, "unused")
 
     for pool in pools:
-        scan = pool.get("scan") or {}
-        resilvering = (str(scan.get("function", "")).upper() == "RESILVER"
-                       and str(scan.get("state", "")).upper() == "SCANNING")
-        topo = pool.get("topology") or {}
-        for group in ("data", "log", "cache", "spare", "special", "dedup"):
-            for v, parents in walk(topo.get(group)):
-                disk, guid = leaf_disk(v), str(v.get("guid", ""))
-                bay = dev_bay.get(disk) if disk else None
-                if bay and guid:
-                    memory[guid] = bay          # remember where this member lives
-                elif not bay and guid in memory:
-                    bay = memory[guid]          # member missing - use last bay
-                if bay:
-                    put(bay, leaf_state(v, parents, resilvering))
+        resilvering = _is_resilvering(pool)
+        topology = pool.get("topology") or {}
+        for group in TOPOLOGY_GROUPS:
+            for vdev, parents in walk(topology.get(group)):
+                disk = leaf_disk(vdev)
+                guid = str(vdev.get("guid", ""))
+                member_bay = dev_bay.get(disk) if disk else None
+                if member_bay and guid:
+                    memory[guid] = member_bay   # remember where this member lives
+                elif not member_bay and guid in memory:
+                    member_bay = memory[guid]   # member missing - use last bay
+                if member_bay:
+                    put(member_bay, leaf_state(vdev, parents, resilvering))
 
     for name, code in (smart or {}).items():
-        bay = dev_bay.get(name)
-        if not bay:
+        smart_bay = dev_bay.get(name)
+        if not smart_bay:
             continue
-        if code & 8:                  # bit 3: SMART status "failing"
-            put(bay, "fault")
-        elif code & 16 and not code & 0b111:
-            put(bay, "warn")          # bit 4: pre-fail attribute at threshold
-        # bits 0-2 alone (command failed / disk in standby): no information
+        if code & SMART_FAILING:
+            put(smart_bay, "fault")
+        elif code & SMART_PREFAIL and not code & SMART_CMD_BITS:
+            put(smart_bay, "warn")
+        # command bits alone (command failed / disk in standby): no information
     return states
 
 
 # --------------------------------------------------------------------------
 # LEDs
 # --------------------------------------------------------------------------
-class Leds:
-    def __init__(self, cfg, styles):
-        l = cfg["leds"]
-        self.cli = l["cli"]
-        self.brightness = l.getint("brightness")
-        self.styles = styles
-        self.env = dict(os.environ)
-        if l["write_protocol"]:
-            self.env["UGREEN_LEDS_WRITE_PROTOCOL"] = l["write_protocol"]
-        self.current = {}
+def disk_led(bay: int) -> str:
+    return f"disk{bay}"
 
-    def set(self, led, state, force=False):
-        """led: 'disk1'..'disk8' or 'netdev'."""
+
+class Leds:
+    """Sets LEDs through ugreen_leds_cli, skipping unchanged ones."""
+
+    def __init__(self, config: Config) -> None:
+        self.cli = config.led_cli
+        self.brightness = config.brightness
+        self.styles = config.styles
+        self.env = dict(os.environ)
+        if config.write_protocol:
+            self.env["UGREEN_LEDS_WRITE_PROTOCOL"] = config.write_protocol
+        self.current: dict[str, LedState] = {}
+
+    def set(self, led: str, state: LedState, force: bool = False) -> None:
+        """Show ``state`` on ``led`` ('disk1'..'disk8' or 'netdev')."""
         if not force and self.current.get(led) == state:
             return
-        s = self.styles[state]
-        args = [self.cli, led]
-        if s[0] == "off":
-            args.append("-off")
-        else:
-            args += ["-color", *map(str, s[1:4]),
-                     "-brightness", str(self.brightness)]
-            args += ["-on"] if s[0] == "on" else [f"-{s[0]}", str(s[4]), str(s[5])]
+        args = [self.cli, led, *self.styles[state].cli_args(self.brightness)]
         try:
-            r = subprocess.run(args, env=self.env, capture_output=True,
-                               text=True, timeout=15)
+            proc = subprocess.run(args, env=self.env, capture_output=True, text=True,
+                                  timeout=CMD_TIMEOUT, check=False)
         except (OSError, subprocess.TimeoutExpired) as e:
             log.error("LED command failed: %s", e)
             return
-        if r.returncode != 0:
+        if proc.returncode != 0:
             log.error("LED command %s failed: %s", " ".join(args),
-                      (r.stderr or r.stdout).strip())
+                      (proc.stderr or proc.stdout).strip())
             return
         if self.current.get(led) != state:
             log.info("%s -> %s", led, state)
         self.current[led] = state
 
+    def set_bays(self, bays: int, state: LedState, force: bool = False) -> None:
+        for bay in range(1, bays + 1):
+            self.set(disk_led(bay), state, force=force)
+
 
 # --------------------------------------------------------------------------
 # LAN LED (host network card - nothing to do with TrueNAS)
 # --------------------------------------------------------------------------
-def lan_status(cfg):
-    """Link of the [lan] interface, then a ping to the default gateway."""
-    iface = cfg["lan"]["interface"]
+def _read_sysfs_net(iface: str, name: str) -> str:
+    try:
+        return Path(f"/sys/class/net/{iface}/{name}").read_text().strip()
+    except OSError:  # no such NIC, or NIC down
+        return ""
 
-    def sysfs(name):
-        try:
-            with open(f"/sys/class/net/{iface}/{name}") as f:
-                return f.read().strip()
-        except OSError:             # no such NIC, or NIC down
-            return ""
 
-    def run(*cmd):
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+def _run_quiet(*cmd: str) -> subprocess.CompletedProcess[str] | None:
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=CMD_TIMEOUT, check=False)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log.debug("%s failed: %s", cmd[0], e)
+        return None
 
-    st = {"interface": iface, "link": sysfs("carrier") == "1",
-          "speed": sysfs("speed"), "gateway": None, "gateway_ok": None}
-    if not st["link"]:
-        st["state"] = "lan_down"
-        return st
-    m = re.search(r"\bvia (\S+)", run("ip", "-4", "route", "show", "default").stdout)
+
+def lan_status(iface: str) -> LanStatus:
+    """Link of ``iface``, then a ping to the default gateway."""
+    link = _read_sysfs_net(iface, "carrier") == "1"
+    speed = _read_sysfs_net(iface, "speed")
+    if not link:
+        return LanStatus(iface, link, speed, None, None, "lan_down")
+
+    gateway: str | None = None
+    gateway_ok: bool | None = None
+    route = _run_quiet("ip", "-4", "route", "show", "default")
+    m = GATEWAY_RE.search(route.stdout) if route else None
     if m:
-        st["gateway"] = m.group(1)
-        st["gateway_ok"] = run("ping", "-q", "-n", "-c", "1", "-w", "3",
-                               st["gateway"]).returncode == 0
-    st["state"] = "lan_up" if st["gateway_ok"] else "lan_nogw"
-    return st
+        gateway = str(m.group(1))
+        ping = _run_quiet("ping", "-q", "-n", "-c", "1", "-w", "3", gateway)
+        gateway_ok = ping is not None and ping.returncode == 0
+    return LanStatus(iface, link, speed, gateway, gateway_ok,
+                     "lan_up" if gateway_ok else "lan_nogw")
 
 
 # --------------------------------------------------------------------------
 # State persistence (remembered bay per ZFS member guid)
 # --------------------------------------------------------------------------
-def load_memory(path):
+def load_memory(path: Path) -> dict[str, int]:
     try:
-        with open(path) as f:
-            return {k: int(v) for k, v in json.load(f).items()}
-    except (OSError, ValueError):
+        data = json.loads(path.read_text())
+        return {str(k): int(v) for k, v in data.items()}
+    except (OSError, ValueError, TypeError, AttributeError):
         return {}
 
 
-def save_memory(path, memory):
+def save_memory(path: Path, memory: Mapping[str, int]) -> None:
+    """Write ``memory`` atomically (temp file + rename)."""
+    tmp = path.with_name(path.name + ".tmp")
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(memory, f)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(memory))
         os.replace(tmp, path)
     except OSError as e:
         log.warning("could not save %s: %s", path, e)
@@ -400,179 +648,232 @@ def save_memory(path, memory):
 # --------------------------------------------------------------------------
 # Commands
 # --------------------------------------------------------------------------
-def cmd_show(cfg, port_to_bay, bays, as_json=False):
-    lan = lan_status(cfg) if cfg["lan"]["interface"] else None
-    pools, ctrls, devs, smart, info = fetch(cfg, cfg["truenas"].getboolean("smart"))
-    dev_bay = map_bays(ctrls, devs, port_to_bay)
-    memory = load_memory(cfg["daemon"]["state_file"])
-    states = compute_states(pools, dev_bay, smart, memory, bays)
+def describe_ports(snapshot: Snapshot, port_to_bay: Sequence[int],
+                   dev_bay: Mapping[str, int],
+                   states: Mapping[int, BayState]) -> list[PortInfo]:
+    """One entry per controller port, in port order (port 1 = first port)."""
+    ports: list[PortInfo] = []
+    for i, (addr, ata) in enumerate(snapshot.ports()):
+        disk = next((name for name, path in snapshot.devices.items()
+                     if f"/{addr}/{ata}/" in path), None)
+        info = snapshot.info.get(disk, DiskInfo()) if disk else DiskInfo()
+        bay = dev_bay.get(disk) if disk else None
+        ports.append(PortInfo(
+            port=i + 1,
+            ata=ata,
+            disk=disk,
+            serial=info.serial,
+            model=info.model,
+            bay=port_to_bay[i] if i < len(port_to_bay) else None,
+            state=states.get(bay) if bay is not None else None,
+        ))
+    return ports
 
-    # one entry per controller port, in port order (port 1 = first port)
-    ports = []
-    order = [(a, ata) for a in sorted(ctrls) for ata in ctrls[a]]
-    for i, (addr, ata) in enumerate(order):
-        disk = next((n for n, p in devs.items() if f"/{addr}/{ata}/" in p), None)
-        serial, model = info.get(disk, ("", "")) if disk else ("", "")
-        ports.append({"port": i + 1, "ata": ata, "disk": disk,
-                      "serial": serial, "model": model,
-                      "bay": port_to_bay[i] if i < len(port_to_bay) else None,
-                      "state": states.get(dev_bay.get(disk)) if disk else None})
+
+def _print_lan(lan: LanStatus) -> None:
+    speed = f", {lan.speed} Mb/s" if lan.link and lan.speed else ""
+    ping = ""
+    if lan.link:
+        if lan.gateway:
+            answer = "answers" if lan.gateway_ok else "NOT answering"
+            ping = f", gateway {lan.gateway} {answer}"
+        else:
+            ping = ", no default gateway"
+    print(f"\nLAN  {lan.interface}: link {'up' if lan.link else 'DOWN'}"
+          f"{speed}{ping}  -> {lan.state}")
+
+
+def cmd_show(config: Config, as_json: bool = False) -> None:
+    lan = lan_status(config.lan_interface) if config.lan_interface else None
+    snapshot = fetch(config.vmid, config.smart)
+    dev_bay = map_bays(snapshot, config.port_to_bay)
+    memory = load_memory(config.state_file)
+    states = compute_states(snapshot.pools, dev_bay, snapshot.smart, memory, config.bays)
+    ports = describe_ports(snapshot, config.port_to_bay, dev_bay, states)
+
     if as_json:
-        print(json.dumps({"controllers": ctrls, "ports": ports,
-                          "bays": {str(b): s for b, s in states.items()},
-                          "lan": lan}))
+        print(json.dumps({
+            "controllers": snapshot.controllers,
+            "ports": [dataclasses.asdict(p) for p in ports],
+            "bays": {str(b): s for b, s in states.items()},
+            "lan": dataclasses.asdict(lan) if lan else None,
+        }))
         return
 
-    if not ctrls:
+    if not snapshot.controllers:
         print("WARNING: no ASM1164 controller visible inside TrueNAS - "
               "is it passed through to this VM?")
     print(f"{'bay':<4} {'disk':<5} {'port':<5} {'serial':<22} {'model':<24} state")
-    for bay in range(1, bays + 1):
-        p = next((p for p in ports if p["bay"] == bay and p["disk"]), None)
+    for bay in range(1, config.bays + 1):
+        p = next((p for p in ports if p.bay == bay and p.disk), None)
         if p:
-            print(f"{bay:<4} {p['disk']:<5} {p['port']:<5} {p['serial'][:22]:<22} "
-                  f"{p['model'][:24]:<24} {states[bay]}")
+            print(f"{bay:<4} {p.disk:<5} {p.port:<5} {p.serial[:22]:<22} "
+                  f"{p.model[:24]:<24} {states[bay]}")
         else:
             print(f"{bay:<4} {'-':<5} {'-':<5} {'-':<22} {'-':<24} {states[bay]}")
     if lan:
-        speed = f", {lan['speed']} Mb/s" if lan["link"] and lan["speed"] else ""
-        ping = ""
-        if lan["link"]:
-            ping = (f", gateway {lan['gateway']} "
-                    f"{'answers' if lan['gateway_ok'] else 'NOT answering'}"
-                    if lan["gateway"] else ", no default gateway")
-        print(f"\nLAN  {lan['interface']}: link {'up' if lan['link'] else 'DOWN'}"
-              f"{speed}{ping}  -> {lan['state']}")
+        _print_lan(lan)
     print("\nCompare the serials with the labels on the drives. "
           "Use --locate N to blink a bay.")
 
 
-def cmd_locate(leds, bay, seconds):
+def cmd_locate(leds: Leds, bay: int, seconds: int) -> None:
     print(f"blinking bay {bay} for {seconds}s ...")
-    leds.set(f"disk{bay}", "locate", force=True)
-    time.sleep(seconds)
-    leds.set(f"disk{bay}", "empty", force=True)
+    leds.set(disk_led(bay), "locate", force=True)
+    try:
+        time.sleep(seconds)
+    finally:
+        leds.set(disk_led(bay), "empty", force=True)
     print("done - the service (if running) restores the real state at its next poll")
 
 
-def cmd_test(leds, bays, lan):
-    for state in ["ok", "unused", "warn", "degraded", "fault", "resilver",
-                  "unreachable", "empty"]:
+def cmd_test(leds: Leds, bays: int, lan: bool) -> None:
+    bay_states: tuple[LedState, ...] = (
+        "ok", "unused", "warn", "degraded", "fault", "resilver", "unreachable", "empty")
+    for state in bay_states:
         print(f"all bays: {state}")
-        for b in range(1, bays + 1):
-            leds.set(f"disk{b}", state, force=True)
-        time.sleep(4)
+        leds.set_bays(bays, state, force=True)
+        time.sleep(TEST_STEP_SECONDS)
     if lan:
-        for state in ["lan_up", "lan_nogw", "lan_down", "empty"]:
+        lan_states: tuple[LedState, ...] = ("lan_up", "lan_nogw", "lan_down", "empty")
+        for state in lan_states:
             print(f"LAN: {state}")
-            leds.set("netdev", state, force=True)
-            time.sleep(4)
+            leds.set(LAN_LED, state, force=True)
+            time.sleep(TEST_STEP_SECONDS)
 
 
-def run_daemon(cfg, leds, port_to_bay, bays, once=False):
-    d = cfg["daemon"]
-    interval = d.getint("interval")
-    unreachable_after = d.getint("unreachable_after")
-    refresh_every = d.getint("refresh_every")
-    smart_on = cfg["truenas"].getboolean("smart")
-    smart_every = max(1, cfg["truenas"].getint("smart_every"))
-    state_file = d["state_file"]
-    memory = load_memory(state_file)
-    lan = bool(cfg["lan"]["interface"])
+class Daemon:
+    """Poll TrueNAS and the LAN in a loop and keep the LEDs up to date."""
 
-    failures, poll, smart_cache = 0, 0, {}
-    log.info("watching TrueNAS VM %s via guest agent, %d bays, every %ds%s",
-             cfg["truenas"]["vmid"], bays, interval,
-             f", LAN LED: {cfg['lan']['interface']}" if lan else "")
-    while True:
-        want_smart = smart_on and poll % smart_every == 0
-        force = poll % refresh_every == 0      # re-send everything now and then
+    def __init__(self, config: Config, leds: Leds) -> None:
+        self.config = config
+        self.leds = leds
+        self.memory = load_memory(config.state_file)
+        self.smart_cache: dict[str, int] = {}
+        self.failures = 0
+        self.poll = 0
+
+    def run(self, once: bool = False) -> None:
+        c = self.config
+        log.info("watching TrueNAS VM %s via guest agent, %d bays, every %ds%s",
+                 c.vmid, c.bays, c.interval,
+                 f", LAN LED: {c.lan_interface}" if c.lan_interface else "")
+        while True:
+            self.step()
+            if once:
+                return
+            time.sleep(c.interval)
+
+    def step(self) -> None:
+        c = self.config
+        force = self.poll % c.refresh_every == 0   # re-send everything now and then
+        want_smart = c.smart and self.poll % c.smart_every == 0
         try:
-            pools, ctrls, devs, smart, _ = fetch(cfg, want_smart)
-            if smart is not None:
-                smart_cache = smart
-            dev_bay = map_bays(ctrls, devs, port_to_bay)
-            if not ctrls:
-                log.warning("no ASM1164 controller visible inside TrueNAS")
-            before = dict(memory)
-            states = compute_states(pools, dev_bay, smart_cache, memory, bays)
-            if memory != before:
-                save_memory(state_file, memory)
-            if failures >= unreachable_after:
-                log.info("TrueNAS reachable again")
-            failures = 0
-            for bay, state in states.items():
-                leds.set(f"disk{bay}", state, force=force)
+            self._update_bays(want_smart, force)
         except RemoteError as e:
-            failures += 1
-            log.warning("poll failed (%d in a row): %s", failures, e)
-            if failures >= unreachable_after:
-                for bay in range(1, bays + 1):
-                    leds.set(f"disk{bay}", "unreachable", force=force)
-        if lan:     # host network - independent of TrueNAS
-            leds.set("netdev", lan_status(cfg)["state"], force=force)
-        poll += 1
-        if once:
-            return
-        time.sleep(interval)
+            self.failures += 1
+            log.warning("poll failed (%d in a row): %s", self.failures, e)
+            if self.failures >= c.unreachable_after:
+                self.leds.set_bays(c.bays, "unreachable", force=force)
+        if c.lan_interface:  # host network - independent of TrueNAS
+            self.leds.set(LAN_LED, lan_status(c.lan_interface).state, force=force)
+        self.poll += 1
+
+    def _update_bays(self, want_smart: bool, force: bool) -> None:
+        c = self.config
+        snapshot = fetch(c.vmid, want_smart)
+        if snapshot.smart is not None:
+            self.smart_cache = snapshot.smart
+        if not snapshot.controllers:
+            log.warning("no ASM1164 controller visible inside TrueNAS")
+        dev_bay = map_bays(snapshot, c.port_to_bay)
+        before = dict(self.memory)
+        states = compute_states(snapshot.pools, dev_bay, self.smart_cache,
+                                self.memory, c.bays)
+        if self.memory != before:
+            save_memory(c.state_file, self.memory)
+        if self.failures >= c.unreachable_after:
+            log.info("TrueNAS reachable again")
+        self.failures = 0
+        for bay, state in states.items():
+            self.leds.set(disk_led(bay), state, force=force)
+
+    def clear_leds(self) -> None:
+        """Don't leave a stale "all green" behind when the service stops."""
+        self.leds.set_bays(self.config.bays, "empty", force=True)
+        if self.config.lan_interface:
+            self.leds.set(LAN_LED, "empty", force=True)
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[1].strip())
-    ap.add_argument("-c", "--config", default="/etc/ugreen-disk-health.conf")
-    g = ap.add_mutually_exclusive_group()
-    g.add_argument("--show", action="store_true",
-                   help="print bay/disk mapping and states, change no LEDs")
-    g.add_argument("--once", action="store_true",
-                   help="poll once, set LEDs, exit")
-    g.add_argument("--locate", type=int, metavar="BAY",
-                   help="blink one bay to check which physical slot it is")
-    g.add_argument("--test", action="store_true",
-                   help="cycle all bays through every colour")
+# --------------------------------------------------------------------------
+# Entry point
+# --------------------------------------------------------------------------
+def _handle_sigterm(_signum: int, _frame: FrameType | None) -> NoReturn:
+    raise SystemExit(0)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    summary = (__doc__ or "").strip().split("\n\n")[0]
+    ap = argparse.ArgumentParser(description=summary)
+    ap.add_argument("-c", "--config", default=DEFAULT_CONFIG,
+                    help=f"config file (default {DEFAULT_CONFIG})")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--show", action="store_true",
+                      help="print bay/disk mapping and states, change no LEDs")
+    mode.add_argument("--once", action="store_true",
+                      help="poll once, set LEDs, exit")
+    mode.add_argument("--locate", type=int, metavar="BAY",
+                      help="blink one bay to check which physical slot it is")
+    mode.add_argument("--test", action="store_true",
+                      help="cycle all bays through every colour")
     ap.add_argument("--json", action="store_true",
                     help="with --show: machine-readable output")
     ap.add_argument("--seconds", type=int, default=20,
                     help="duration for --locate (default 20)")
-    ap.add_argument("-v", "--verbose", action="store_true")
-    args = ap.parse_args()
+    ap.add_argument("-v", "--verbose", action="store_true",
+                    help="debug logging")
+    return ap
 
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ap = build_parser()
+    args = ap.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(levelname)s %(message)s")
-    cfg = load_config(args.config)
-    bays = cfg["leds"].getint("bays")
-    port_to_bay = [int(x) for x in cfg["leds"]["port_to_bay"].split(",")]
-    styles = {k: parse_style(v) for k, v in DEFAULT_STYLES.items()}
-    for k, v in cfg["styles"].items():
-        if k not in styles:
-            sys.exit(f"unknown style '{k}' in [styles]")
-        styles[k] = parse_style(v)
+    try:
+        config = load_config(args.config)
+    except ConfigError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
 
     if args.show:
         try:
-            cmd_show(cfg, port_to_bay, bays, as_json=args.json)
+            cmd_show(config, as_json=args.json)
         except RemoteError as e:
-            sys.exit(f"error: {e}")
-        return
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+        return 0
 
-    leds = Leds(cfg, styles)
-    if args.locate:
+    leds = Leds(config)
+    if args.locate is not None:
+        if not 1 <= args.locate <= config.bays:
+            ap.error(f"--locate: bay must be between 1 and {config.bays}")
         cmd_locate(leds, args.locate, args.seconds)
     elif args.test:
-        cmd_test(leds, bays, bool(cfg["lan"]["interface"]))
+        cmd_test(leds, config.bays, bool(config.lan_interface))
     else:
-        def stop(*_):
-            raise SystemExit(0)
-        signal.signal(signal.SIGTERM, stop)
+        daemon = Daemon(config, leds)
+        signal.signal(signal.SIGTERM, _handle_sigterm)
         try:
-            run_daemon(cfg, leds, port_to_bay, bays, once=args.once)
+            daemon.run(once=args.once)
         finally:
             if not args.once:
-                # don't leave a stale "all green" behind when the service stops
-                for bay in range(1, bays + 1):
-                    leds.set(f"disk{bay}", "empty", force=True)
-                if cfg["lan"]["interface"]:
-                    leds.set("netdev", "empty", force=True)
+                daemon.clear_leds()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

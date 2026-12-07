@@ -19,7 +19,7 @@ The **LAN LED** shows one network card of the Proxmox host (picked during instal
 
 | LED | Meaning |
 |---|---|
-| green | link up, default gateway answers ping |
+| cyan | link up, default gateway answers ping |
 | orange | link up, gateway not answering |
 | red | no link (cable / switch) |
 

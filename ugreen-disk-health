@@ -65,7 +65,7 @@ DEFAULT_STYLES: dict[LedState, str] = {
     "fault": "blink 255 0 0 300 300",           # FAULTED/UNAVAIL/REMOVED or SMART failing
     "unreachable": "breath 0 80 255 2000 2000",  # TrueNAS not answering (VM down?)
     "locate": "blink 255 255 255 150 150",      # --locate
-    "lan_up": "on 0 255 0",                     # LAN: link up, gateway answers
+    "lan_up": "on 0 255 255",                   # LAN: link up, gateway answers
     "lan_nogw": "on 255 110 0",                 # LAN: link up, gateway not answering
     "lan_down": "on 255 0 0",                   # LAN: no link (cable, switch)
 }

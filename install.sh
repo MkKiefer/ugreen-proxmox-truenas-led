@@ -67,8 +67,9 @@ agent_enabled() { qm config "$1" 2>/dev/null | grep -qE '^agent:[[:space:]]*(1|e
 agent_ok()      { qm agent "$1" ping >/dev/null 2>&1; }
 svc_active()    { systemctl is-active --quiet "$SERVICE" 2>/dev/null; }
 
-set_conf() {     # set_conf KEY VALUE  - replace value, keep trailing comment
-  sed -i -E "s|^(${1}[[:space:]]*=[[:space:]]*)[^;#[:space:]]*|\1${2}|" "$CONF"
+set_conf() {     # set_conf KEY VALUE  - replace value (may be empty), keep trailing comment
+  sed -i -E -e "s|^(${1}[[:space:]]*=)[[:space:]]*[^;#[:space:]]*|\1 ${2}|" \
+            -e "s|^(${1}[[:space:]]*=.*[^[:space:]])([;#])|\1 \2|" "$CONF"
 }
 
 fetch_file() {   # fetch_file NAME DEST - local copy next to this script, else GitHub
@@ -163,13 +164,16 @@ health of your TrueNAS disks on the NAS bay LEDs:
   green = healthy     orange = warning     red blinking = failed/missing
   white = not in pool purple = resilvering blue = TrueNAS not answering
 
+The LAN LED shows a network card of this host: green = link up,
+orange = gateway not answering, red = no link.
+
 It will ask before every change:
   1. pick your TrueNAS VM and enable its QEMU guest agent
   2. install build tools and build the LED tool (ugreen_leds_cli)
   3. test the LEDs and match the bays
   4. install and start the service
 
-Continue?" 20 || exit 0
+Continue?" 23 || exit 0
 }
 
 pick_vm() {
@@ -361,6 +365,40 @@ Please open an issue at github.com/$REPO with that output." 15
   msg_ok "LED test passed"
 }
 
+setup_lan() {    # sets LAN_IFACE (empty = LAN LED off)
+  LAN_IFACE=""
+  leds netdev -color 0 80 255 -brightness 128 -on
+  TITLE="LAN LED" ask "The LAN (network) LED on the front should now light up BLUE.
+
+Does it?" 10
+  local ok=$?
+  leds netdev -off
+  if ((ok)); then
+    msg_ok "LAN LED not used"; return
+  fi
+
+  local items=() n state def=""
+  for n in /sys/class/net/*; do
+    [[ -e $n/device ]] || continue                     # physical cards only
+    n=${n##*/}
+    if [[ $(cat "/sys/class/net/$n/carrier" 2>/dev/null) == 1 ]]; then
+      state="link up, $(cat "/sys/class/net/$n/speed" 2>/dev/null) Mb/s"
+      [[ -z $def ]] && def=$n
+    else
+      state="no link"
+    fi
+    items+=("$n" "$state")
+  done
+  items+=("off" "don't use the LAN LED")
+  LAN_IFACE=$(TITLE="LAN LED" wt --default-item "${def:-off}" --menu \
+"Which network card should the LAN LED show?" 16 74 6 "${items[@]}") || exit 0
+  if [[ $LAN_IFACE == off ]]; then
+    LAN_IFACE=""; msg_ok "LAN LED not used"; return
+  fi
+
+  msg_ok "LAN LED: $LAN_IFACE"
+}
+
 install_files() {
   local tmp f
   tmp=$(mktemp -d)
@@ -378,6 +416,7 @@ install_files() {
     install -D -m 644 "$tmp/ugreen-disk-health.conf" "$CONF"
   fi
   set_conf vmid "$VMID"
+  set_conf interface "$LAN_IFACE"
   rm -rf "$tmp"
   systemctl daemon-reload
   msg_ok "Service files installed ($BIN, $CONF)"
@@ -491,6 +530,7 @@ $show"
   ${GN}Done.${CL} The bay LEDs now show your TrueNAS disk health:
     green  healthy          orange  warning / errors      red blinking  failed / missing
     white  not in a pool    purple  resilvering           blue          TrueNAS not answering
+  The LAN LED shows the network card: green link up, orange gateway not answering, red no link.
 
   Useful commands:
     ugreen-disk-health --show          status of all bays
@@ -513,6 +553,7 @@ setup_agent
 install_deps
 build_cli
 test_leds
+setup_lan
 install_files
 map_bays
 finish

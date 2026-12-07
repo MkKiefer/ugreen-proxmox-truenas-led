@@ -10,6 +10,9 @@ pool layout and, less often, the SMART health of each disk. It maps every disk t
 port it sits on at the ASMedia ASM1164 controller, and sets the bay LED with
 ugreen_leds_cli (https://github.com/miskcoo/ugreen_leds_controller).
 
+The LAN LED shows the link of one host network card and whether the default
+gateway answers ping.
+
 Python 3 standard library only.
 """
 
@@ -40,6 +43,9 @@ DEFAULT_STYLES = {
     "fault":       "blink 255 0 0 300 300",  # FAULTED/UNAVAIL/REMOVED or SMART failing
     "unreachable": "breath 0 80 255 2000 2000",  # TrueNAS not answering (VM down?)
     "locate":      "blink 255 255 255 150 150",  # --locate
+    "lan_up":      "on 0 255 0",             # LAN: link up, gateway answers
+    "lan_nogw":    "on 255 110 0",           # LAN: link up, gateway not answering
+    "lan_down":    "on 255 0 0",             # LAN: no link (cable, switch)
 }
 
 # Higher number wins when several things are known about one bay.
@@ -104,6 +110,7 @@ def load_config(path):
         "daemon": {"interval": "30", "unreachable_after": "3",
                    "refresh_every": "20",
                    "state_file": "/var/lib/ugreen-disk-health/state.json"},
+        "lan": {"interface": ""},
         "styles": {},
     })
     if path and not cfg.read(path):
@@ -310,11 +317,12 @@ class Leds:
             self.env["UGREEN_LEDS_WRITE_PROTOCOL"] = l["write_protocol"]
         self.current = {}
 
-    def set(self, bay, state, force=False):
-        if not force and self.current.get(bay) == state:
+    def set(self, led, state, force=False):
+        """led: 'disk1'..'disk8' or 'netdev'."""
+        if not force and self.current.get(led) == state:
             return
         s = self.styles[state]
-        args = [self.cli, f"disk{bay}"]
+        args = [self.cli, led]
         if s[0] == "off":
             args.append("-off")
         else:
@@ -331,9 +339,40 @@ class Leds:
             log.error("LED command %s failed: %s", " ".join(args),
                       (r.stderr or r.stdout).strip())
             return
-        if self.current.get(bay) != state:
-            log.info("bay %d -> %s", bay, state)
-        self.current[bay] = state
+        if self.current.get(led) != state:
+            log.info("%s -> %s", led, state)
+        self.current[led] = state
+
+
+# --------------------------------------------------------------------------
+# LAN LED (host network card - nothing to do with TrueNAS)
+# --------------------------------------------------------------------------
+def lan_status(cfg):
+    """Link of the [lan] interface, then a ping to the default gateway."""
+    iface = cfg["lan"]["interface"]
+
+    def sysfs(name):
+        try:
+            with open(f"/sys/class/net/{iface}/{name}") as f:
+                return f.read().strip()
+        except OSError:             # no such NIC, or NIC down
+            return ""
+
+    def run(*cmd):
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+
+    st = {"interface": iface, "link": sysfs("carrier") == "1",
+          "speed": sysfs("speed"), "gateway": None, "gateway_ok": None}
+    if not st["link"]:
+        st["state"] = "lan_down"
+        return st
+    m = re.search(r"\bvia (\S+)", run("ip", "-4", "route", "show", "default").stdout)
+    if m:
+        st["gateway"] = m.group(1)
+        st["gateway_ok"] = run("ping", "-q", "-n", "-c", "1", "-w", "3",
+                               st["gateway"]).returncode == 0
+    st["state"] = "lan_up" if st["gateway_ok"] else "lan_nogw"
+    return st
 
 
 # --------------------------------------------------------------------------
@@ -362,6 +401,7 @@ def save_memory(path, memory):
 # Commands
 # --------------------------------------------------------------------------
 def cmd_show(cfg, port_to_bay, bays, as_json=False):
+    lan = lan_status(cfg) if cfg["lan"]["interface"] else None
     pools, ctrls, devs, smart, info = fetch(cfg, cfg["truenas"].getboolean("smart"))
     dev_bay = map_bays(ctrls, devs, port_to_bay)
     memory = load_memory(cfg["daemon"]["state_file"])
@@ -379,7 +419,8 @@ def cmd_show(cfg, port_to_bay, bays, as_json=False):
                       "state": states.get(dev_bay.get(disk)) if disk else None})
     if as_json:
         print(json.dumps({"controllers": ctrls, "ports": ports,
-                          "bays": {str(b): s for b, s in states.items()}}))
+                          "bays": {str(b): s for b, s in states.items()},
+                          "lan": lan}))
         return
 
     if not ctrls:
@@ -393,25 +434,39 @@ def cmd_show(cfg, port_to_bay, bays, as_json=False):
                   f"{p['model'][:24]:<24} {states[bay]}")
         else:
             print(f"{bay:<4} {'-':<5} {'-':<5} {'-':<22} {'-':<24} {states[bay]}")
+    if lan:
+        speed = f", {lan['speed']} Mb/s" if lan["link"] and lan["speed"] else ""
+        ping = ""
+        if lan["link"]:
+            ping = (f", gateway {lan['gateway']} "
+                    f"{'answers' if lan['gateway_ok'] else 'NOT answering'}"
+                    if lan["gateway"] else ", no default gateway")
+        print(f"\nLAN  {lan['interface']}: link {'up' if lan['link'] else 'DOWN'}"
+              f"{speed}{ping}  -> {lan['state']}")
     print("\nCompare the serials with the labels on the drives. "
           "Use --locate N to blink a bay.")
 
 
 def cmd_locate(leds, bay, seconds):
     print(f"blinking bay {bay} for {seconds}s ...")
-    leds.set(bay, "locate", force=True)
+    leds.set(f"disk{bay}", "locate", force=True)
     time.sleep(seconds)
-    leds.set(bay, "empty", force=True)
+    leds.set(f"disk{bay}", "empty", force=True)
     print("done - the service (if running) restores the real state at its next poll")
 
 
-def cmd_test(leds, bays):
+def cmd_test(leds, bays, lan):
     for state in ["ok", "unused", "warn", "degraded", "fault", "resilver",
                   "unreachable", "empty"]:
         print(f"all bays: {state}")
         for b in range(1, bays + 1):
-            leds.set(b, state, force=True)
+            leds.set(f"disk{b}", state, force=True)
         time.sleep(4)
+    if lan:
+        for state in ["lan_up", "lan_nogw", "lan_down", "empty"]:
+            print(f"LAN: {state}")
+            leds.set("netdev", state, force=True)
+            time.sleep(4)
 
 
 def run_daemon(cfg, leds, port_to_bay, bays, once=False):
@@ -423,10 +478,12 @@ def run_daemon(cfg, leds, port_to_bay, bays, once=False):
     smart_every = max(1, cfg["truenas"].getint("smart_every"))
     state_file = d["state_file"]
     memory = load_memory(state_file)
+    lan = bool(cfg["lan"]["interface"])
 
     failures, poll, smart_cache = 0, 0, {}
-    log.info("watching TrueNAS VM %s via guest agent, %d bays, every %ds",
-             cfg["truenas"]["vmid"], bays, interval)
+    log.info("watching TrueNAS VM %s via guest agent, %d bays, every %ds%s",
+             cfg["truenas"]["vmid"], bays, interval,
+             f", LAN LED: {cfg['lan']['interface']}" if lan else "")
     while True:
         want_smart = smart_on and poll % smart_every == 0
         force = poll % refresh_every == 0      # re-send everything now and then
@@ -445,13 +502,15 @@ def run_daemon(cfg, leds, port_to_bay, bays, once=False):
                 log.info("TrueNAS reachable again")
             failures = 0
             for bay, state in states.items():
-                leds.set(bay, state, force=force)
+                leds.set(f"disk{bay}", state, force=force)
         except RemoteError as e:
             failures += 1
             log.warning("poll failed (%d in a row): %s", failures, e)
             if failures >= unreachable_after:
                 for bay in range(1, bays + 1):
-                    leds.set(bay, "unreachable", force=force)
+                    leds.set(f"disk{bay}", "unreachable", force=force)
+        if lan:     # host network - independent of TrueNAS
+            leds.set("netdev", lan_status(cfg)["state"], force=force)
         poll += 1
         if once:
             return
@@ -499,7 +558,7 @@ def main():
     if args.locate:
         cmd_locate(leds, args.locate, args.seconds)
     elif args.test:
-        cmd_test(leds, bays)
+        cmd_test(leds, bays, bool(cfg["lan"]["interface"]))
     else:
         def stop(*_):
             raise SystemExit(0)
@@ -510,7 +569,9 @@ def main():
             if not args.once:
                 # don't leave a stale "all green" behind when the service stops
                 for bay in range(1, bays + 1):
-                    leds.set(bay, "empty", force=True)
+                    leds.set(f"disk{bay}", "empty", force=True)
+                if cfg["lan"]["interface"]:
+                    leds.set("netdev", "empty", force=True)
 
 
 if __name__ == "__main__":

@@ -15,6 +15,16 @@ disk health and shows it on the bay LEDs.
 | blue breathing | TrueNAS not answering |
 | off | empty slot |
 
+The **LAN LED** shows one network card of the Proxmox host (picked during install):
+
+| LED | Meaning |
+|---|---|
+| green | link up, default gateway answers ping |
+| orange | link up, gateway not answering |
+| red | no link (cable / switch) |
+
+Change it with `[lan] interface = ...` in the config (empty = LED off).
+
 ## Requirements
 
 - UGREEN **DXP4800 GT** (the only model tested so far)
@@ -41,7 +51,7 @@ TrueNAS through the guest agent.
 ## Use
 
 ```bash
-ugreen-disk-health --show        # status of every slot
+ugreen-disk-health --show        # status of every slot and the LAN
 ugreen-disk-health --locate 2    # blink slot 2
 journalctl -u ugreen-disk-health -f
 ```

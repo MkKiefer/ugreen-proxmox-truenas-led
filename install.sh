@@ -163,6 +163,7 @@ health of your TrueNAS disks on the NAS bay LEDs:
 
   green = healthy     orange = warning     red blinking = failed/missing
   white = not in pool purple = resilvering blue = TrueNAS not answering
+  slow green breathing = healthy, spun down
 
 The LAN LED shows a network card of this host: green = link up,
 orange = gateway not answering, red = no link.
@@ -530,6 +531,7 @@ $show"
   ${GN}Done.${CL} The bay LEDs now show your TrueNAS disk health:
     green  healthy          orange  warning / errors      red blinking  failed / missing
     white  not in a pool    purple  resilvering           blue          TrueNAS not answering
+    slow green breathing    healthy, spun down (standby)
   The LAN LED shows the network card: green link up, orange gateway not answering, red no link.
 
   Useful commands:

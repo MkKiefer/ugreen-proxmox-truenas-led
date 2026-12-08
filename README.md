@@ -8,6 +8,7 @@ disk health and shows it on the bay LEDs.
 | LED | Meaning |
 |---|---|
 | green | disk healthy |
+| green breathing (slow) | disk healthy, spun down (standby) |
 | white | disk present, not in a pool |
 | orange | errors, offline, or SMART warning |
 | red blinking | disk failed or missing |

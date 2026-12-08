@@ -6,7 +6,8 @@ TrueNAS VM.
 
 Runs on the Proxmox HOST. Every few seconds it asks TrueNAS (through the QEMU
 guest agent - no network - using TrueNAS' own `midclt` API client) for the
-pool layout and, less often, the SMART health of each disk. It maps every disk
+pool layout, the power state of each disk (sleeping healthy disks get their
+own LED look) and, less often, the SMART health. It maps every disk
 to its physical bay through the port it sits on at the ASMedia ASM1164
 controller, and sets the bay LED with ugreen_leds_cli
 (https://github.com/miskcoo/ugreen_leds_controller).
@@ -41,7 +42,8 @@ log = logging.getLogger("ugreen-disk-health")
 # --------------------------------------------------------------------------
 # Types
 # --------------------------------------------------------------------------
-BayState = Literal["empty", "unused", "ok", "resilver", "warn", "degraded", "fault"]
+BayState = Literal["empty", "unused", "ok", "standby", "resilver", "warn", "degraded",
+                   "fault"]
 LanState = Literal["lan_up", "lan_nogw", "lan_down"]
 LedState = Union[BayState, LanState, Literal["unreachable", "locate"]]
 LedMode = Literal["on", "blink", "breath", "off"]
@@ -59,6 +61,7 @@ DEFAULT_STYLES: dict[LedState, str] = {
     "empty": "off",                             # no disk in the bay
     "unused": "on 255 255 255",                 # disk present, not in any pool
     "ok": "on 0 255 0",                         # pool member, ONLINE, no errors
+    "standby": "breath 0 255 0 3000 3000",      # like ok, but the disk is spun down
     "resilver": "breath 160 0 255 1000 1000",   # disk being resilvered
     "warn": "on 255 110 0",                     # errors counted, OFFLINE, SMART pre-fail
     "degraded": "on 255 0 0",                   # ZFS marked the disk DEGRADED
@@ -72,7 +75,8 @@ DEFAULT_STYLES: dict[LedState, str] = {
 
 # Higher number wins when several things are known about one bay.
 SEVERITY: dict[BayState, int] = {
-    "empty": 0, "unused": 1, "ok": 2, "resilver": 3, "warn": 4, "degraded": 5, "fault": 6,
+    "empty": 0, "unused": 1, "ok": 2, "standby": 2, "resilver": 3, "warn": 4, "degraded": 5,
+    "fault": 6,
 }
 
 ASM1164_VENDOR = "0x1b21"
@@ -92,6 +96,9 @@ TEST_STEP_SECONDS = 4
 SMART_CMD_BITS = 0b111  # bits 0-2: command line / open / command failed (e.g. standby)
 SMART_FAILING = 1 << 3  # bit 3: SMART status "failing"
 SMART_PREFAIL = 1 << 4  # bit 4: pre-fail attribute at or below threshold
+# Exit code we ask `smartctl -n standby,N` to use when a disk sleeps (STANDBY or SLEEP).
+# It only sends CHECK POWER MODE then, which does not spin the disk up.
+STANDBY_EXIT = 7
 
 PCI_ATA_RE = re.compile(r"/([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7])/(ata\d+)/")
 PARTITION_RE = re.compile(r"(sd[a-z]+)\d*$")
@@ -101,6 +108,7 @@ GATEWAY_RE = re.compile(r"\bvia (\S+)")
 # Shell script run inside TrueNAS via `qm guest exec <vmid> --pass-stdin 1 -- sh -s`.
 REMOTE_SCRIPT = r"""
 SMART=__SMART__
+POWER=__POWER__
 echo "@@POOLS"
 midclt call pool.query 2>/dev/null || echo "@@ERR midclt"
 echo "@@DEVS"
@@ -111,26 +119,29 @@ for c in /sys/bus/pci/devices/*; do
   ctrls="$ctrls ${c##*/}"
   echo "CTRL ${c##*/} $(cd "$c" && ls -d ata* 2>/dev/null | tr '\n' ' ')"
 done
+disks=""
 for d in /sys/block/sd*; do
   [ -e "$d" ] || continue
-  echo "DEV ${d##*/} $(readlink -f "$d")"
+  p=$(readlink -f "$d")
+  echo "DEV ${d##*/} $p"
+  for c in $ctrls; do
+    case "$p" in *"/$c/"*) disks="$disks ${d##*/}" ;; esac
+  done
 done
 echo "@@INFO"
 lsblk -dnro NAME,SERIAL,MODEL 2>/dev/null
+if [ "$POWER" = 1 ]; then
+  echo "@@POWER"
+  for n in $disks; do
+    smartctl -n standby,__STANDBY_EXIT__ -i "/dev/$n" >/dev/null 2>&1
+    echo "POWER $n $?"
+  done
+fi
 if [ "$SMART" = 1 ]; then
   echo "@@SMART"
-  for d in /sys/block/sd*; do
-    [ -e "$d" ] || continue
-    p=$(readlink -f "$d")
-    for c in $ctrls; do
-      case "$p" in
-        *"/$c/"*)
-          n=${d##*/}
-          smartctl -n standby -H "/dev/$n" >/dev/null 2>&1
-          echo "SMART $n $?"
-          ;;
-      esac
-    done
+  for n in $disks; do
+    smartctl -n standby -H "/dev/$n" >/dev/null 2>&1
+    echo "SMART $n $?"
   done
 fi
 echo "@@END"
@@ -205,6 +216,7 @@ class Config:
     vmid: str
     smart: bool
     smart_every: int
+    standby: bool
     led_cli: str
     write_protocol: str
     bays: int
@@ -232,6 +244,7 @@ class Snapshot:
     devices: dict[str, str]             # sdX -> resolved sysfs path
     smart: dict[str, int] | None     # sdX -> smartctl exit code; None = not checked
     info: dict[str, DiskInfo]           # sdX -> serial / model
+    standby: frozenset[str] | None = None  # sleeping disks; None = not checked
 
     def ports(self) -> list[tuple[str, str]]:
         """Global port list (PCI address, ataN) over all matching controllers."""
@@ -258,13 +271,14 @@ class PortInfo:
     model: str
     bay: int | None
     state: BayState | None
+    power: str | None               # "active", "standby", None = not checked / no disk
 
 
 # --------------------------------------------------------------------------
 # Config
 # --------------------------------------------------------------------------
 CONFIG_DEFAULTS: dict[str, dict[str, str]] = {
-    "truenas": {"vmid": "", "smart": "yes", "smart_every": "20"},
+    "truenas": {"vmid": "", "smart": "yes", "smart_every": "20", "standby": "yes"},
     "leds": {"cli": "/usr/local/bin/ugreen_leds_cli", "write_protocol": "smbus-block",
              "bays": "4", "port_to_bay": "1,2,3,4", "brightness": "64"},
     "daemon": {"interval": "30", "unreachable_after": "3", "refresh_every": "20",
@@ -312,8 +326,9 @@ def load_config(path: str | None) -> Config:
         raise ConfigError("set [truenas] vmid (the TrueNAS VM's ID) in the config file")
     try:
         smart = cfg.getboolean("truenas", "smart")
+        standby = cfg.getboolean("truenas", "standby")
     except ValueError:
-        raise ConfigError("[truenas] smart must be yes or no") from None
+        raise ConfigError("[truenas] smart and standby must be yes or no") from None
 
     bays = _getint(cfg, "leds", "bays", minimum=1)
     try:
@@ -330,6 +345,7 @@ def load_config(path: str | None) -> Config:
         vmid=vmid,
         smart=smart,
         smart_every=_getint(cfg, "truenas", "smart_every", minimum=1),
+        standby=standby,
         led_cli=cfg["leds"]["cli"],
         write_protocol=cfg["leds"]["write_protocol"],
         bays=bays,
@@ -347,13 +363,15 @@ def load_config(path: str | None) -> Config:
 # --------------------------------------------------------------------------
 # Talking to TrueNAS
 # --------------------------------------------------------------------------
-def fetch(vmid: str, with_smart: bool) -> Snapshot:
+def fetch(vmid: str, with_smart: bool, with_power: bool = False) -> Snapshot:
     """Run REMOTE_SCRIPT inside the TrueNAS VM through the QEMU guest agent.
 
     No network involved; the agent runs commands as root in the guest.
     """
     script = (REMOTE_SCRIPT
               .replace("__SMART__", "1" if with_smart else "0")
+              .replace("__POWER__", "1" if with_power else "0")
+              .replace("__STANDBY_EXIT__", str(STANDBY_EXIT))
               .replace("__VEN__", ASM1164_VENDOR)
               .replace("__DEV__", ASM1164_DEVICE))
     cmd = ["qm", "guest", "exec", vmid, "--pass-stdin", "1",
@@ -435,8 +453,14 @@ def parse_remote(text: str) -> Snapshot:
             if parts[:1] == ["SMART"] and len(parts) == 3 and parts[2].isdigit():
                 smart[parts[1]] = int(parts[2])
 
+    standby: frozenset[str] | None = None
+    if "POWER" in sections:
+        standby = frozenset(
+            parts[1] for parts in map(str.split, sections["POWER"])
+            if parts[:1] == ["POWER"] and len(parts) == 3 and parts[2] == str(STANDBY_EXIT))
+
     return Snapshot(pools=pools, controllers=controllers, devices=devices,
-                    smart=smart, info=info)
+                    smart=smart, info=info, standby=standby)
 
 
 # --------------------------------------------------------------------------
@@ -540,6 +564,15 @@ def compute_states(pools: Sequence[Json], dev_bay: Mapping[str, int],
             put(smart_bay, "warn")
         # command bits alone (command failed / disk in standby): no information
     return states
+
+
+def apply_standby(states: dict[int, BayState], dev_bay: Mapping[str, int],
+                  standby: frozenset[str] | None) -> None:
+    """Show sleeping disks as "standby" - only healthy ones, problems always win."""
+    for name in standby or ():
+        bay = dev_bay.get(name)
+        if bay is not None and states.get(bay) == "ok":
+            states[bay] = "standby"
 
 
 # --------------------------------------------------------------------------
@@ -658,6 +691,9 @@ def describe_ports(snapshot: Snapshot, port_to_bay: Sequence[int],
                      if f"/{addr}/{ata}/" in path), None)
         info = snapshot.info.get(disk, DiskInfo()) if disk else DiskInfo()
         bay = dev_bay.get(disk) if disk else None
+        power = None
+        if disk and snapshot.standby is not None:
+            power = "standby" if disk in snapshot.standby else "active"
         ports.append(PortInfo(
             port=i + 1,
             ata=ata,
@@ -666,6 +702,7 @@ def describe_ports(snapshot: Snapshot, port_to_bay: Sequence[int],
             model=info.model,
             bay=port_to_bay[i] if i < len(port_to_bay) else None,
             state=states.get(bay) if bay is not None else None,
+            power=power,
         ))
     return ports
 
@@ -685,10 +722,11 @@ def _print_lan(lan: LanStatus) -> None:
 
 def cmd_show(config: Config, as_json: bool = False) -> None:
     lan = lan_status(config.lan_interface) if config.lan_interface else None
-    snapshot = fetch(config.vmid, config.smart)
+    snapshot = fetch(config.vmid, config.smart, config.standby)
     dev_bay = map_bays(snapshot, config.port_to_bay)
     memory = load_memory(config.state_file)
     states = compute_states(snapshot.pools, dev_bay, snapshot.smart, memory, config.bays)
+    apply_standby(states, dev_bay, snapshot.standby)
     ports = describe_ports(snapshot, config.port_to_bay, dev_bay, states)
 
     if as_json:
@@ -703,14 +741,15 @@ def cmd_show(config: Config, as_json: bool = False) -> None:
     if not snapshot.controllers:
         print("WARNING: no ASM1164 controller visible inside TrueNAS - "
               "is it passed through to this VM?")
-    print(f"{'bay':<4} {'disk':<5} {'port':<5} {'serial':<22} {'model':<24} state")
+    print(f"{'bay':<4} {'disk':<5} {'port':<5} {'serial':<22} {'model':<24} "
+          f"{'power':<8} state")
     for bay in range(1, config.bays + 1):
         p = next((p for p in ports if p.bay == bay and p.disk), None)
         if p:
             print(f"{bay:<4} {p.disk:<5} {p.port:<5} {p.serial[:22]:<22} "
-                  f"{p.model[:24]:<24} {states[bay]}")
+                  f"{p.model[:24]:<24} {p.power or '-':<8} {states[bay]}")
         else:
-            print(f"{bay:<4} {'-':<5} {'-':<5} {'-':<22} {'-':<24} {states[bay]}")
+            print(f"{bay:<4} {'-':<5} {'-':<5} {'-':<22} {'-':<24} {'-':<8} {states[bay]}")
     if lan:
         _print_lan(lan)
     print("\nCompare the serials with the labels on the drives. "
@@ -729,7 +768,8 @@ def cmd_locate(leds: Leds, bay: int, seconds: int) -> None:
 
 def cmd_test(leds: Leds, bays: int, lan: bool) -> None:
     bay_states: tuple[LedState, ...] = (
-        "ok", "unused", "warn", "degraded", "fault", "resilver", "unreachable", "empty")
+        "ok", "standby", "unused", "warn", "degraded", "fault", "resilver", "unreachable",
+        "empty")
     for state in bay_states:
         print(f"all bays: {state}")
         leds.set_bays(bays, state, force=True)
@@ -781,7 +821,7 @@ class Daemon:
 
     def _update_bays(self, want_smart: bool, force: bool) -> None:
         c = self.config
-        snapshot = fetch(c.vmid, want_smart)
+        snapshot = fetch(c.vmid, want_smart, c.standby)
         if snapshot.smart is not None:
             self.smart_cache = snapshot.smart
         if not snapshot.controllers:
@@ -790,6 +830,7 @@ class Daemon:
         before = dict(self.memory)
         states = compute_states(snapshot.pools, dev_bay, self.smart_cache,
                                 self.memory, c.bays)
+        apply_standby(states, dev_bay, snapshot.standby)
         if self.memory != before:
             save_memory(c.state_file, self.memory)
         if self.failures >= c.unreachable_after:

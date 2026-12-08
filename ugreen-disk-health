@@ -7,7 +7,11 @@ TrueNAS VM.
 Runs on the Proxmox HOST. Every few seconds it asks TrueNAS (through the QEMU
 guest agent - no network - using TrueNAS' own `midclt` API client) for the
 pool layout, the power state of each disk (sleeping healthy disks get their
-own LED look) and, less often, the SMART health. It maps every disk
+own LED look) and, less often, the SMART health.
+
+Disk spin-down is respected: a disk only gets SMART commands while it is busy
+anyway (its I/O counters moved since the last poll); an idle disk only gets
+CHECK POWER MODE (`hdparm -C`), which neither wakes it nor does real work. It maps every disk
 to its physical bay through the port it sits on at the ASMedia ASM1164
 controller, and sets the bay LED with ugreen_leds_cli
 (https://github.com/miskcoo/ugreen_leds_controller).
@@ -96,9 +100,8 @@ TEST_STEP_SECONDS = 4
 SMART_CMD_BITS = 0b111  # bits 0-2: command line / open / command failed (e.g. standby)
 SMART_FAILING = 1 << 3  # bit 3: SMART status "failing"
 SMART_PREFAIL = 1 << 4  # bit 4: pre-fail attribute at or below threshold
-# Exit code we ask `smartctl -n standby,N` to use when a disk sleeps (STANDBY or SLEEP).
-# It only sends CHECK POWER MODE then, which does not spin the disk up.
-STANDBY_EXIT = 7
+# `hdparm -C` power states that mean the disk is spun down.
+ASLEEP_STATES = frozenset({"standby", "sleeping"})
 
 PCI_ATA_RE = re.compile(r"/([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7])/(ata\d+)/")
 PARTITION_RE = re.compile(r"(sd[a-z]+)\d*$")
@@ -106,9 +109,14 @@ LSBLK_ESCAPE_RE = re.compile(r"\\x([0-9a-fA-F]{2})")
 GATEWAY_RE = re.compile(r"\bvia (\S+)")
 
 # Shell script run inside TrueNAS via `qm guest exec <vmid> --pass-stdin 1 -- sh -s`.
+# __SMART__: "*" = SMART-check every disk (smartctl -n standby never wakes one),
+#            otherwise the disks due for a check - checked only if they are busy.
+# __PREV_IO__: "sdX=count ..." I/O counters of the previous poll; a disk whose
+#            counter moved is busy, so a command costs its spin-down timer nothing.
 REMOTE_SCRIPT = r"""
-SMART=__SMART__
+SMART="__SMART__"
 POWER=__POWER__
+PREV_IO="__PREV_IO__"
 echo "@@POOLS"
 midclt call pool.query 2>/dev/null || echo "@@ERR midclt"
 echo "@@DEVS"
@@ -130,20 +138,33 @@ for d in /sys/block/sd*; do
 done
 echo "@@INFO"
 lsblk -dnro NAME,SERIAL,MODEL 2>/dev/null
-if [ "$POWER" = 1 ]; then
-  echo "@@POWER"
-  for n in $disks; do
-    smartctl -n standby,__STANDBY_EXIT__ -i "/dev/$n" >/dev/null 2>&1
-    echo "POWER $n $?"
-  done
-fi
-if [ "$SMART" = 1 ]; then
-  echo "@@SMART"
-  for n in $disks; do
+echo "@@DISKS"
+for n in $disks; do
+  # reads + writes + discards + flushes; SMART/hdparm pass-through is not counted
+  io=$(awk '{print $1 + $5 + $12 + $16}' "/sys/block/$n/stat" 2>/dev/null)
+  busy=0
+  case " $PREV_IO " in *" $n=$io "*) ;; *" $n="*) busy=1 ;; esac
+  power=-
+  if [ "$POWER" = 1 ]; then
+    if [ $busy = 1 ]; then
+      power=active
+    else
+      power=$(hdparm -C "/dev/$n" 2>/dev/null | sed -n 's/.*drive state is: *//p')
+    fi
+  fi
+  smart=-
+  check=0
+  if [ "$SMART" = "*" ]; then
+    check=1
+  elif [ $busy = 1 ]; then
+    case " $SMART " in *" $n "*) check=1 ;; esac
+  fi
+  if [ $check = 1 ]; then
     smartctl -n standby -H "/dev/$n" >/dev/null 2>&1
-    echo "SMART $n $?"
-  done
-fi
+    smart=$?
+  fi
+  echo "DISK $n ${io:-0} $smart ${power:--}"
+done
 echo "@@END"
 """
 
@@ -242,9 +263,15 @@ class Snapshot:
     pools: list[Json]
     controllers: dict[str, list[str]]   # PCI address -> ata ports, in port order
     devices: dict[str, str]             # sdX -> resolved sysfs path
-    smart: dict[str, int] | None     # sdX -> smartctl exit code; None = not checked
+    smart: dict[str, int]               # sdX -> smartctl exit code (checked disks only)
     info: dict[str, DiskInfo]           # sdX -> serial / model
-    standby: frozenset[str] | None = None  # sleeping disks; None = not checked
+    io: dict[str, int] = dataclasses.field(default_factory=dict)     # sdX -> I/O counter
+    power: dict[str, str] = dataclasses.field(default_factory=dict)  # sdX -> hdparm -C state
+
+    @property
+    def standby(self) -> frozenset[str]:
+        """Disks that are spun down."""
+        return frozenset(n for n, state in self.power.items() if state in ASLEEP_STATES)
 
     def ports(self) -> list[tuple[str, str]]:
         """Global port list (PCI address, ataN) over all matching controllers."""
@@ -271,7 +298,7 @@ class PortInfo:
     model: str
     bay: int | None
     state: BayState | None
-    power: str | None               # "active", "standby", None = not checked / no disk
+    power: str | None               # hdparm -C state, None = not checked / no disk
 
 
 # --------------------------------------------------------------------------
@@ -363,15 +390,20 @@ def load_config(path: str | None) -> Config:
 # --------------------------------------------------------------------------
 # Talking to TrueNAS
 # --------------------------------------------------------------------------
-def fetch(vmid: str, with_smart: bool, with_power: bool = False) -> Snapshot:
+def fetch(vmid: str, smart: str = "", power: bool = False,
+          prev_io: Mapping[str, int] | None = None) -> Snapshot:
     """Run REMOTE_SCRIPT inside the TrueNAS VM through the QEMU guest agent.
 
     No network involved; the agent runs commands as root in the guest.
+    ``smart`` is "" (no SMART), "*" (all disks) or the disks due for a check.
     """
+    if not re.fullmatch(r"[\w* ]*", smart):
+        raise ValueError(f"bad disk list {smart!r}")
+    prev = " ".join(f"{n}={c}" for n, c in (prev_io or {}).items() if n.isalnum())
     script = (REMOTE_SCRIPT
-              .replace("__SMART__", "1" if with_smart else "0")
-              .replace("__POWER__", "1" if with_power else "0")
-              .replace("__STANDBY_EXIT__", str(STANDBY_EXIT))
+              .replace("__SMART__", smart)
+              .replace("__POWER__", "1" if power else "0")
+              .replace("__PREV_IO__", prev)
               .replace("__VEN__", ASM1164_VENDOR)
               .replace("__DEV__", ASM1164_DEVICE))
     cmd = ["qm", "guest", "exec", vmid, "--pass-stdin", "1",
@@ -445,22 +477,23 @@ def parse_remote(text: str) -> Snapshot:
         if name in devices:
             info[name] = DiskInfo(*(_unescape_lsblk(f) for f in rest[:2]))
 
-    smart: dict[str, int] | None = None
-    if "SMART" in sections:
-        smart = {}
-        for line in sections["SMART"]:
-            parts = line.split()
-            if parts[:1] == ["SMART"] and len(parts) == 3 and parts[2].isdigit():
-                smart[parts[1]] = int(parts[2])
-
-    standby: frozenset[str] | None = None
-    if "POWER" in sections:
-        standby = frozenset(
-            parts[1] for parts in map(str.split, sections["POWER"])
-            if parts[:1] == ["POWER"] and len(parts) == 3 and parts[2] == str(STANDBY_EXIT))
+    smart: dict[str, int] = {}
+    io: dict[str, int] = {}
+    power: dict[str, str] = {}
+    for line in sections.get("DISKS", []):
+        parts = line.split()
+        if parts[:1] != ["DISK"] or len(parts) != 5:
+            continue
+        _, name, count, code, state = parts
+        if count.isdigit():
+            io[name] = int(count)
+        if code.isdigit():
+            smart[name] = int(code)
+        if state != "-":
+            power[name] = state
 
     return Snapshot(pools=pools, controllers=controllers, devices=devices,
-                    smart=smart, info=info, standby=standby)
+                    smart=smart, info=info, io=io, power=power)
 
 
 # --------------------------------------------------------------------------
@@ -567,9 +600,9 @@ def compute_states(pools: Sequence[Json], dev_bay: Mapping[str, int],
 
 
 def apply_standby(states: dict[int, BayState], dev_bay: Mapping[str, int],
-                  standby: frozenset[str] | None) -> None:
+                  standby: frozenset[str]) -> None:
     """Show sleeping disks as "standby" - only healthy ones, problems always win."""
-    for name in standby or ():
+    for name in standby:
         bay = dev_bay.get(name)
         if bay is not None and states.get(bay) == "ok":
             states[bay] = "standby"
@@ -691,9 +724,7 @@ def describe_ports(snapshot: Snapshot, port_to_bay: Sequence[int],
                      if f"/{addr}/{ata}/" in path), None)
         info = snapshot.info.get(disk, DiskInfo()) if disk else DiskInfo()
         bay = dev_bay.get(disk) if disk else None
-        power = None
-        if disk and snapshot.standby is not None:
-            power = "standby" if disk in snapshot.standby else "active"
+        power = snapshot.power.get(disk) if disk else None
         ports.append(PortInfo(
             port=i + 1,
             ata=ata,
@@ -722,7 +753,7 @@ def _print_lan(lan: LanStatus) -> None:
 
 def cmd_show(config: Config, as_json: bool = False) -> None:
     lan = lan_status(config.lan_interface) if config.lan_interface else None
-    snapshot = fetch(config.vmid, config.smart, config.standby)
+    snapshot = fetch(config.vmid, "*" if config.smart else "", config.standby)
     dev_bay = map_bays(snapshot, config.port_to_bay)
     memory = load_memory(config.state_file)
     states = compute_states(snapshot.pools, dev_bay, snapshot.smart, memory, config.bays)
@@ -742,14 +773,14 @@ def cmd_show(config: Config, as_json: bool = False) -> None:
         print("WARNING: no ASM1164 controller visible inside TrueNAS - "
               "is it passed through to this VM?")
     print(f"{'bay':<4} {'disk':<5} {'port':<5} {'serial':<22} {'model':<24} "
-          f"{'power':<8} state")
+          f"{'power':<12} state")
     for bay in range(1, config.bays + 1):
         p = next((p for p in ports if p.bay == bay and p.disk), None)
         if p:
             print(f"{bay:<4} {p.disk:<5} {p.port:<5} {p.serial[:22]:<22} "
-                  f"{p.model[:24]:<24} {p.power or '-':<8} {states[bay]}")
+                  f"{p.model[:24]:<24} {p.power or '-':<12} {states[bay]}")
         else:
-            print(f"{bay:<4} {'-':<5} {'-':<5} {'-':<22} {'-':<24} {'-':<8} {states[bay]}")
+            print(f"{bay:<4} {'-':<5} {'-':<5} {'-':<22} {'-':<24} {'-':<12} {states[bay]}")
     if lan:
         _print_lan(lan)
     print("\nCompare the serials with the labels on the drives. "
@@ -789,7 +820,9 @@ class Daemon:
         self.config = config
         self.leds = leds
         self.memory = load_memory(config.state_file)
-        self.smart_cache: dict[str, int] = {}
+        self.smart_cache: dict[str, int] = {}   # sdX -> last smartctl exit code
+        self.smart_poll: dict[str, int] = {}    # sdX -> poll of its last SMART check
+        self.io: dict[str, int] = {}            # sdX -> I/O counter at the last poll
         self.failures = 0
         self.poll = 0
 
@@ -807,9 +840,8 @@ class Daemon:
     def step(self) -> None:
         c = self.config
         force = self.poll % c.refresh_every == 0   # re-send everything now and then
-        want_smart = c.smart and self.poll % c.smart_every == 0
         try:
-            self._update_bays(want_smart, force)
+            self._update_bays(force)
         except RemoteError as e:
             self.failures += 1
             log.warning("poll failed (%d in a row): %s", self.failures, e)
@@ -819,11 +851,24 @@ class Daemon:
             self.leds.set(LAN_LED, lan_status(c.lan_interface).state, force=force)
         self.poll += 1
 
-    def _update_bays(self, want_smart: bool, force: bool) -> None:
+    def _smart_due(self) -> str:
+        """Disks due for SMART (sent only to disks that are busy anyway)."""
+        if not self.config.smart:
+            return ""
+        return " ".join(n for n in self.io
+                        if self.poll - self.smart_poll.get(n, -self.config.smart_every)
+                        >= self.config.smart_every)
+
+    def _update_bays(self, force: bool) -> None:
         c = self.config
-        snapshot = fetch(c.vmid, want_smart, c.standby)
-        if snapshot.smart is not None:
-            self.smart_cache = snapshot.smart
+        snapshot = fetch(c.vmid, self._smart_due(), c.standby, self.io)
+        self.io = snapshot.io
+        for name, code in snapshot.smart.items():
+            self.smart_cache[name] = code
+            self.smart_poll[name] = self.poll
+        for gone in set(self.smart_cache) - set(self.io):   # disk pulled
+            self.smart_cache.pop(gone, None)
+            self.smart_poll.pop(gone, None)
         if not snapshot.controllers:
             log.warning("no ASM1164 controller visible inside TrueNAS")
         dev_bay = map_bays(snapshot, c.port_to_bay)
